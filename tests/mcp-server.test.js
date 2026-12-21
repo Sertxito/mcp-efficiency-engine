@@ -12,6 +12,7 @@ const { initializeProject } = require("../packages/core/src/project");
 const { readEvents } = require("../packages/core/src/telemetry");
 const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+const { ElicitRequestSchema } = require("@modelcontextprotocol/sdk/types.js");
 const {
   approvalMessage,
   createApprovalBroker,
@@ -75,11 +76,84 @@ test("MCP preserves redacted success and failure results across handler restart 
     await handler({ task: "Inspect another explicitly requested plan" });
     const restarted = createRunToolHandler(fixture.options);
     const before = fs.readFileSync(file, "utf8");
-    assert.deepEqual(await restarted({ run_id: state.run_id }), result);
-    assert.deepEqual(await restarted({ run_id: state.run_id, cancel: true }), result);
+    for (const cancel of [false, true]) {
+      const retrieved = await restarted({ run_id: state.run_id, cancel });
+      assert.equal(retrieved.isError, result.isError);
+      assert.match(retrieved.content.at(-1).text, new RegExp(state.run_id));
+      assert.match(retrieved.content.at(-1).text, /did not start or retry a task/);
+      assert.ok(retrieved.content.at(-1).text.includes(new Date(state.started_at).toISOString()));
+      assert.deepEqual(retrieved.content.slice(0, -1), result.content);
+    }
     assert.equal(fs.readFileSync(file, "utf8"), before, "Status retrieval must not modify persisted evidence");
     assert.equal(fixture.starts(), 2, "Retrieving results must never invoke the CLI");
   }
+});
+
+test("MCP forwards packed context selection to the CLI and keeps grounded as the default", async t => {
+  const packedFixture = durableFixture(t);
+  const groundedFixture = durableFixture(t);
+  const invocations = [];
+  const packedSpawn = packedFixture.options.spawnProcess;
+  packedFixture.options.spawnProcess = (command, args, options) => {
+    invocations.push([...args]);
+    return packedSpawn(command, args, options);
+  };
+  const server = createMcpServer(packedFixture.options);
+  const client = new Client({ name: "test-context-mode", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await server.close(); });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const packed = await client.callTool({ name: "mcpee_run", arguments: {
+    task: "Inspect one bounded local feature", context_mode: "packed",
+  } });
+
+  const groundedSpawn = groundedFixture.options.spawnProcess;
+  groundedFixture.options.spawnProcess = (command, args, options) => {
+    invocations.push([...args]);
+    return groundedSpawn(command, args, options);
+  };
+  const grounded = await createRunToolHandler(groundedFixture.options)({
+    task: "Inspect the current canonical plan",
+  });
+
+  assert.notEqual(packed.isError, true);
+  assert.equal(grounded.isError, false);
+  assert.ok(invocations[0].includes("--pack-context"));
+  assert.equal(invocations[1].includes("--pack-context"), false);
+  const packedStarted = readEvents(packedFixture.root).find(event => event.event_name === "mcp.tool.started");
+  const groundedStarted = readEvents(groundedFixture.root).find(event => event.event_name === "mcp.tool.started");
+  assert.equal(packedStarted.attributes.context_mode, "packed");
+  assert.equal(groundedStarted.attributes.context_mode, "grounded");
+});
+
+test("MCP exposes post-change validation progress without starting another run", async t => {
+  const fixture = durableFixture(t);
+  fixture.options.pollWindowMs = 20;
+  let closeChild;
+  fixture.options.spawnProcess = (_command, _args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    setImmediate(() => child.emit("message", {
+      type: "mcpee-authoring-progress", stage: "validation", status: "starting", attempt: 1,
+    }));
+    closeChild = () => {
+      child.stdout.end(`${options.env.MCPEE_CHAT_RESULT_MARKER}${JSON.stringify({ content: "Checks completed" })}\n`);
+      child.stderr.end();
+      child.emit("close", 0, null);
+    };
+    return child;
+  };
+  const handler = createRunToolHandler(fixture.options);
+  const pending = JSON.parse((await handler({ task: "Fix the bounded issue" })).content[0].text);
+  assert.equal(pending.progress.stage, "validation");
+  assert.equal(pending.progress.status, "starting");
+  assert.equal(fixture.snapshot().state.progress.stage, "validation");
+  closeChild();
+  const completed = await handler({ run_id: pending.run_id });
+  assert.equal(completed.isError, false);
+  assert.equal(completed.content[0].text, "Checks completed");
 });
 
 test("MCP resumes directly with original task authorization instead of creating a nested recovery agent", async t => {
@@ -90,6 +164,35 @@ test("MCP resumes directly with original task authorization instead of creating 
   const lease = recovery.createSessionRecord(fixture.root, {
     session_id: sessionId, task_sha256: recovery.hash(task), execution_sha256: "a".repeat(64),
     workflow_id: "deliver-feature", agent_id: "backend", model: "auto",
+  });
+
+  test("MCP resumes lifecycle work using the outer task hash recorded by the run", async t => {
+    const fixture = durableFixture(t);
+    const recovery = require("../packages/execution-engine/src/recoverable-sessions");
+    const sessionId = "10000000-0000-4000-8000-000000000097";
+    const outerTask = "Corrige todos los bloqueos del flujo aprobado";
+    const lifecycleTask = "Implementa TASK-001";
+    const lease = recovery.createSessionRecord(fixture.root, {
+      session_id: sessionId, task_sha256: recovery.hash(lifecycleTask),
+      origin_task_sha256: recovery.hash(outerTask), execution_sha256: "a".repeat(64),
+      workflow_id: "deliver-feature", agent_id: "product", model: "auto",
+    });
+    fs.writeFileSync(lease.filename, JSON.stringify({
+      ...lease.record, status: "interrupted", owner_pid: 2147483647,
+    }));
+    const spawnProcess = fixture.options.spawnProcess;
+    fixture.options.spawnProcess = (command, args, options) => {
+      assert.equal(args[args.indexOf("--task") + 1], outerTask);
+      assert.equal(args.includes("--resume-session"), true);
+      assert.equal(args[args.indexOf("--resume-session") + 1], sessionId);
+      assert.equal(options.env.MCPEE_MCP_ORIGINAL_TASK_SHA256,
+        recovery.hash(outerTask));
+      return spawnProcess(command, args, options);
+    };
+    const handler = createRunToolHandler(fixture.options);
+    const result = await handler({ task: outerTask, resume_session_id: sessionId });
+    assert.equal(result.isError, false);
+    assert.equal(fixture.starts(), 1);
   });
   const record = { ...lease.record, status: "interrupted", owner_pid: 2147483647 };
   fs.writeFileSync(lease.filename, JSON.stringify(record));
@@ -140,9 +243,12 @@ test("MCP rejects recovery of a live or completed session before starting any ch
 test("MCP persists execution tool progress and approval channel errors without a false decision", async t => {
   const fixture = durableFixture(t);
   let sawWaiting = false;
+  let duplicate;
+  let handler;
   fixture.options.approve = async () => {
     const state = fixture.snapshot().state;
     sawWaiting = state.progress.status === "waiting-approval";
+    duplicate = await handler({ task: "Do not start a duplicate" });
     throw new Error("Host approval timed out");
   };
   fixture.options.spawnProcess = (_command, _args, options) => {
@@ -170,16 +276,59 @@ test("MCP persists execution tool progress and approval channel errors without a
     })(); });
     return child;
   };
-  const handler = createRunToolHandler(fixture.options);
+  handler = createRunToolHandler(fixture.options);
   const result = await handler({ task: "Inspect project tools" });
   assert.equal(result.isError, true);
   assert.equal(sawWaiting, true);
+  assert.equal(duplicate.isError, true);
+  assert.match(duplicate.content[0].text, /approval\/waiting-approval/);
+  assert.match(duplicate.content[0].text, /mcpee_run_status/);
   const state = fixture.snapshot().state;
   assert.equal(state.status, "failed");
   assert.equal(state.progress.status, "approval-error");
   const events = readEvents(fixture.root);
   assert.ok(events.some(event => event.event_name === "mcp.approval.requested"));
   assert.ok(events.some(event => event.event_name === "mcp.approval.failed"));
+  assert.ok(!events.some(event => event.event_name === "mcp.approval.completed"));
+});
+
+test("a cancelled MCP approval is reported without a decision, not as a channel failure", async t => {
+  const fixture = durableFixture(t);
+  fixture.options.mcpServer = { server: {
+    getClientCapabilities: () => ({ elicitation: { form: {} } }),
+    elicitInput: async () => ({ action: "cancel" }),
+  } };
+  let brokerResult;
+  fixture.options.spawnProcess = (_command, _args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    setImmediate(() => { void (async () => {
+      try {
+        const response = await fetch(options.env.MCPEE_APPROVAL_BROKER_URL, {
+          method: "POST",
+          headers: { authorization: `Bearer ${options.env.MCPEE_APPROVAL_BROKER_TOKEN}`, "content-type": "application/json" },
+          body: JSON.stringify({ kind: "copilot-tool", details: { tool: "powershell" } }),
+        });
+        brokerResult = { status: response.status, body: await response.json() };
+        child.stdout.end();
+        child.stderr.end("Approval channel failed");
+        child.emit("close", 1, null);
+      } catch (error) { child.emit("error", error); }
+    })(); });
+    return child;
+  };
+  const result = await createRunToolHandler(fixture.options)({ task: "Inspect project" }, { requestId: 1 });
+  assert.equal(result.isError, true);
+  assert.equal(brokerResult.status, 503);
+  assert.equal(brokerResult.body.error, "approval-no-decision");
+  assert.match(brokerResult.body.message, /cancelled.*without a decision/i);
+  assert.match(brokerResult.body.message, /interactive session/);
+  assert.equal(fixture.snapshot().state.progress.status, "approval-no-decision");
+  const events = readEvents(fixture.root);
+  assert.ok(events.some(event => event.event_name === "mcp.approval.no_decision"));
+  assert.ok(!events.some(event => event.event_name === "mcp.approval.failed"));
   assert.ok(!events.some(event => event.event_name === "mcp.approval.completed"));
 });
 
@@ -226,10 +375,54 @@ test("MCP sends an approval only while a host tool call is open and keeps that c
   assert.equal(statusReturned, false, "The status call must stay open while the approval is pending.");
   decide();
   assert.equal((await decision).approved, true);
+  const afterApproval = JSON.parse((await status).content[0].text);
+  assert.equal(afterApproval.progress.stage, "approval");
+  assert.equal(afterApproval.progress.status, "approval-approved");
   closeChild();
-  await status;
+  await handler({ run_id: first.run_id });
   const requested = readEvents(fixture.root).find(event => event.event_name === "mcp.approval.requested");
   assert.equal(requested.attributes.host_tool_call_open, true);
+});
+
+test("MCP fails approval closed if no host call opens", async t => {
+  const fixture = durableFixture(t);
+  fixture.options.pollWindowMs = 10;
+  fixture.options.approvalHostGraceMs = 30;
+  let called = false;
+  fixture.options.approve = async () => { called = true; return true; };
+  let requestApproval;
+  fixture.options.spawnProcess = (_command, _args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    requestApproval = async () => {
+      const response = await fetch(options.env.MCPEE_APPROVAL_BROKER_URL, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${options.env.MCPEE_APPROVAL_BROKER_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ kind: "copilot-tool", details: { tool: "powershell" } }),
+      });
+      const body = await response.json();
+      child.stdout.end();
+      child.stderr.end(body.message);
+      child.emit("close", 1, null);
+      return { status: response.status, body };
+    };
+    return child;
+  };
+  const handler = createRunToolHandler(fixture.options);
+  const first = JSON.parse((await handler({ task: "Inspect project tools" })).content[0].text);
+  const response = await requestApproval();
+  assert.equal(response.status, 503);
+  assert.match(response.body.message, /No MCPEE tool call was open/);
+  assert.equal(called, false);
+  const result = await handler({ run_id: first.run_id });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /No MCPEE tool call was open/);
+  assert.equal(fixture.snapshot().state.progress.status, "approval-error");
 });
 
 test("MCP reports a dead-owner interruption with last progress, without replay or false completion", async t => {
@@ -322,7 +515,10 @@ test("MCP surfaces terminal persistence failure instead of claiming durable comp
   assert.match(result.content[0].text, /Do not report durable completion/);
   const event = readEvents(fixture.root).find(event => event.event_name === "mcp.run.persistence.failed");
   assert.ok(event);
-  assert.deepEqual(await handler({ run_id: event.attributes.run_id }), result);
+  const status = await handler({ run_id: event.attributes.run_id });
+  assert.equal(status.isError, true);
+  assert.deepEqual(status.content.slice(0, -1), result.content);
+  assert.match(status.content.at(-1).text, /did not start or retry a task/);
   assert.equal(fixture.starts(), 1);
 });
 
@@ -429,14 +625,23 @@ test("MCP elicitation gates transfer and per-action approval, failing closed whe
   }), true);
   assert.equal(requests[0].mode, "form");
   assert.match(requests[0].message, /src\/service\.js/);
-  assert.deepEqual(requests[0].requestedSchema.properties.decision.enum, ["approve", "deny"]);
+  assert.deepEqual(requests[0].requestedSchema.required, ["decision"]);
 
   client.server.elicitInput = async () => ({ action: "accept" });
-  assert.equal(await requestApprovalFromMcp(client, "project-data-transfer", {}), true);
+  await assert.rejects(requestApprovalFromMcp(client, "project-data-transfer", {}), /explicit approval decision/);
   client.server.elicitInput = async () => ({ action: "accept", content: { decision: "deny" } });
   assert.equal(await requestApprovalFromMcp(client, "project-data-transfer", {}), false);
+  client.server.elicitInput = async () => ({ action: "accept", content: { decision: "approve", extra: true } });
+  await assert.rejects(requestApprovalFromMcp(client, "project-data-transfer", {}), /explicit approval decision/);
   client.server.elicitInput = async () => ({ action: "decline" });
   assert.equal(await requestApprovalFromMcp(client, "copilot-tool", {}), false);
+  client.server.elicitInput = async () => ({ action: "cancel" });
+  await assert.rejects(requestApprovalFromMcp(client, "copilot-tool", {}), /cancelled.*without a decision/i);
+  client.server.elicitInput = async () => { throw new Error("host disconnected"); };
+  await assert.rejects(
+    requestApprovalFromMcp(client, "copilot-tool", {}),
+    error => error.code === "approval-channel-failed" && /channel failed/i.test(error.message),
+  );
   client.server.getClientCapabilities = () => ({});
   await assert.rejects(
     requestApprovalFromMcp(client, "copilot-tool", {}),
@@ -448,6 +653,36 @@ test("MCP elicitation gates transfer and per-action approval, failing closed whe
     requestApprovalFromMcp(client, "copilot-tool", {}, cancelled.signal),
     /abort/i,
   );
+});
+
+test("MCP confirmation requires an explicit action-bound choice over the real protocol", async t => {
+  const server = createMcpServer({
+    projectRoot: os.tmpdir(),
+    packageRoot: path.resolve(__dirname, ".."),
+  });
+  const client = new Client(
+    { name: "test-confirmation-host", version: "1.0.0" },
+    { capabilities: { elicitation: { form: {} } } },
+  );
+  const responses = [{ action: "accept", content: { decision: "approve" } },
+    { action: "accept", content: { decision: "deny" } }, { action: "cancel" }];
+  const seen = [];
+  client.setRequestHandler(ElicitRequestSchema, async request => {
+    seen.push(request.params);
+    return responses.shift();
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await server.close(); });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const details = { tool: "powershell", arguments: '{"command":"git status"}' };
+  assert.equal(await requestApprovalFromMcp(server, "copilot-tool", details), true);
+  assert.equal(await requestApprovalFromMcp(server, "copilot-tool", details), false);
+  await assert.rejects(requestApprovalFromMcp(server, "copilot-tool", details), /cancelled.*without a decision/i);
+  assert.equal(seen.length, 3);
+  for (const request of seen) {
+    assert.deepEqual(request.requestedSchema.required, ["decision"]);
+    assert.match(request.message, /powershell[\s\S]*git status/);
+  }
 });
 
 test("approval summaries show the exact requested Copilot action", () => {
@@ -576,6 +811,59 @@ test("MCP preserves redacted validation failures even when Copilot returned a re
   assert.equal(result.content[0].text.includes("private-value"), false);
 });
 
+test("MCP repository status reports cached upstream and inventory without launching a run or writing the index", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-repo-status-"));
+  const git = (...args) => {
+    const result = spawnSync("git", ["--no-pager", ...args], { cwd: root, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const server = createMcpServer({
+    projectRoot: root, packageRoot: path.resolve(__dirname, ".."),
+    spawnProcess: () => assert.fail("Repository inspection must not start a Copilot run"),
+  });
+  const client = new Client({ name: "test-repo-status", version: "1.0.0" });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  git("init", "--template=", "-b", "main");
+  fs.writeFileSync(path.join(root, "removed file.md"), "tracked\n");
+  fs.writeFileSync(path.join(root, ".gitignore"), "*.tmp\n");
+  git("add", "--", "removed file.md", ".gitignore");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-m", "Fixture");
+  git("remote", "add", "origin", "https://example.invalid/repo.git");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  git("branch", "--set-upstream-to=origin/main", "main");
+  fs.unlinkSync(path.join(root, "removed file.md"));
+  fs.mkdirSync(path.join(root, "docs", "generated"), { recursive: true });
+  fs.writeFileSync(path.join(root, "docs", "generated", "new.md"), "new\n");
+  fs.writeFileSync(path.join(root, "excluded.tmp"), "ignored\n");
+  const index = path.join(root, ".git", "index");
+  const before = fs.readFileSync(index);
+  const beforeMtime = fs.statSync(index).mtimeMs;
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const response = await client.callTool({ name: "mcpee_repository_status", arguments: {} });
+  assert.notEqual(response.isError, true, response.content[0].text);
+  const result = JSON.parse(response.content[0].text);
+  assert.deepEqual([result.branch, result.upstream, result.ahead, result.behind, result.remote_checked],
+    ["main", "origin/main", 0, 0, false]);
+  assert.deepEqual(result.tracked_deletions, { count: 1, paths: ["removed file.md"] });
+  assert.deepEqual(result.untracked, { count: 1, groups: [{ path: "docs/generated/", count: 1 }], other_count: 0 });
+  assert.equal(result.staged_changes, 0);
+  const cli = spawnSync(process.execPath, [
+    path.resolve(__dirname, "..", "packages", "cli", "bin", "mcpee.js"),
+    "repo-status", "--project", root,
+  ], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(cli.status, 0, cli.stderr || cli.error?.message);
+  assert.deepEqual(JSON.parse(cli.stdout), result);
+  assert.deepEqual(fs.readFileSync(index), before);
+  assert.equal(fs.statSync(index).mtimeMs, beforeMtime);
+  assert.equal(fs.existsSync(path.join(root, ".mcpee")), false);
+});
+
 test("MCP server advertises the task tool to ordinary host clients", async (t) => {
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-mcp-protocol-"));
   t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }));
@@ -592,9 +880,15 @@ test("MCP server advertises the task tool to ordinary host clients", async (t) =
   });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   const tools = await client.listTools();
+  const supersessionPreview = tools.tools.find(tool => tool.name === "mcpee_specs_supersession_preview");
+  const supersessionConfirm = tools.tools.find(tool => tool.name === "mcpee_specs_supersession_confirm");
+  assert.equal(supersessionPreview.annotations.readOnlyHint, true);
+  assert.equal(supersessionConfirm.annotations.readOnlyHint, false);
+  assert.ok(supersessionConfirm.inputSchema.required.includes("confirm_sha256"));
   const runTool = tools.tools.find((tool) => tool.name === "mcpee_run");
   assert.ok(runTool);
-  assert.deepEqual(Object.keys(runTool.inputSchema.properties), ["task", "feature", "through", "resume_session_id"]);
+  assert.deepEqual(Object.keys(runTool.inputSchema.properties),
+    ["task", "feature", "through", "resume_session_id", "context_mode"]);
   assert.deepEqual(runTool.inputSchema.required, ["task"]);
   const statusTool = tools.tools.find((tool) => tool.name === "mcpee_run_status");
   assert.ok(statusTool);
@@ -609,6 +903,12 @@ test("MCP server advertises the task tool to ordinary host clients", async (t) =
   assert.equal(decideTool.annotations.openWorldHint, false);
   assert.equal(decideTool.annotations.readOnlyHint, false);
   assert.ok(decideTool.inputSchema.required.includes("resolution"));
+  const addDecisionTool = tools.tools.find((tool) => tool.name === "mcpee_specs_add_decision");
+  assert.ok(addDecisionTool);
+  assert.equal(addDecisionTool.annotations.openWorldHint, false);
+  assert.equal(addDecisionTool.annotations.readOnlyHint, false);
+  assert.ok(addDecisionTool.inputSchema.required.includes("question"));
+  assert.ok(addDecisionTool.inputSchema.required.includes("answer"));
   const manualPreview = tools.tools.find((tool) => tool.name === "mcpee_specs_manual_preview");
   const manualReview = tools.tools.find((tool) => tool.name === "mcpee_specs_manual_review");
   assert.equal(manualPreview.annotations.readOnlyHint, true);
@@ -688,6 +988,7 @@ test("MCP server advertises the task tool to ordinary host clients", async (t) =
     }, undefined, { timeout: 25_000 });
     assert.equal(result.isError, false);
     assert.equal(result.content[0].text, "Verified inspection result");
+    assert.match(result.content.at(-1).text, /did not start or retry a task/);
     assert.equal(starts, 1);
     const retrieved = await client.callTool({
       name: "mcpee_run_status", arguments: { run_id: pending.run_id },

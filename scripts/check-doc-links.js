@@ -14,6 +14,12 @@ const ignoredPaths = new Set([
   "knowledge/normalized",
   "knowledge/traceability",
 ]);
+const projectDirectoryReferences = new Set([
+  "docs/generated",
+  "knowledge/sources",
+  ".mcpee/reports/runs",
+  ".mcpee/reports/workflows",
+]);
 const markdownFiles = [];
 const problems = [];
 
@@ -83,10 +89,22 @@ function resolveMarkdownTarget(sourceFile, target) {
     const readme = ["README.md", "readme.md", "index.md"]
       .map((name) => path.join(resolved, name))
       .find((candidate) => fs.existsSync(candidate));
-    if (readme) resolved = readme;
+    if (readme) {
+      resolved = readme;
+    } else if (projectDirectoryReferences.has(
+      path.relative(root, localTarget).replace(/\\/g, "/").toLowerCase())) {
+      return {};
+    }
+  }
+  if (!fs.existsSync(resolved) && projectDirectoryReferences.has(
+    path.relative(root, localTarget).replace(/\\/g, "/").toLowerCase())) {
+    return {};
   }
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
     return { error: `missing target: ${target}` };
+  }
+  if (rawAnchor && /^l\d+(?:-l\d+)?$/i.test(rawAnchor)) {
+    return {};
   }
   if (rawAnchor && /\.md$/i.test(resolved)) {
     const anchors = anchorsFor(fs.readFileSync(resolved, "utf8"));

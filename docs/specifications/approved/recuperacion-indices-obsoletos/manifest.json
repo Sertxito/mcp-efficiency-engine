@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "generated_by": "mcpee",
+  "kind": "atomic-functional-specifications",
+  "status": "draft-structurally-validated",
+  "review_required": false,
+  "semantic_atomicity": "not-proven-by-structural-validation; one file is not proof of one business goal",
+  "index": "docs/specifications/approved/recuperacion-indices-obsoletos/spec.md",
+  "citation_corrections": [
+    {
+      "use_case": "UC-001",
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "previous_line": 9,
+      "line": 10,
+      "quote_sha256": "475b4a9330fbd1ff7e1a81d13c4556eccec7a8c9feeb122af4c0cb2d8f2857ac"
+    }
+  ],
+  "document": "docs/specifications/approved/recuperacion-indices-obsoletos/specification.json",
+  "advancement": "validated",
+  "index_sha256": "c444871d4a2f43cb17d8fec8c5aa49de73935b7d8ef713d1fe273695fddfb968",
+  "document_sha256": "370ded58ed9aa6a9f8c0638ca80bb345c0a72f79973a18a46c44e197f8eea6d1",
+  "sources": [
+    {
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "sha256": "f7ac85764ba40e79a36e29a06f6343740b4d18d6ec61402e879f54ec91aaf20c",
+      "headings": [
+        {
+          "line": 3,
+          "title": "Alcance aprobado",
+          "level": 2
+        },
+        {
+          "line": 12,
+          "title": "Limites",
+          "level": 2
+        },
+        {
+          "line": 18,
+          "title": "Fuentes",
+          "level": 2
+        }
+      ],
+      "sections": [
+        {
+          "line": 1,
+          "title": "Recuperacion de indices obsoletos",
+          "level": 1
+        },
+        {
+          "line": 3,
+          "title": "Alcance aprobado",
+          "level": 2
+        },
+        {
+          "line": 12,
+          "title": "Limites",
+          "level": 2
+        },
+        {
+          "line": 18,
+          "title": "Fuentes",
+          "level": 2
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "UC-001",
+      "title": "Continuar una tarea local con evidencia obsoleta",
+      "name": "continuar-con-indice-obsoleto",
+      "goal": "Continuar una tarea sin cambios en archivos y conocer la evidencia no disponible.",
+      "path": "docs/specifications/approved/recuperacion-indices-obsoletos/continuar-con-indice-obsoleto.md",
+      "sha256": "bdf9a3527b4e629d19e1bf4586357a4b6707dc902195a4fc9337507ba2225cbf",
+      "dependencies": [],
+      "open_questions": [],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+          "line": 5,
+          "quote": "MCPEE excluye los directorios generados `.next` de futuras indexaciones."
+        },
+        {
+          "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+          "line": 10,
+          "quote": "modificacion conserva sus controles; no se ocultan errores de integridad."
+        }
+      ]
+    }
+  ],
+  "coverage": [
+    {
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "line": 3,
+      "status": "covered",
+      "use_cases": [
+        "UC-001"
+      ],
+      "reason": "Define la recuperacion y sus controles."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "line": 12,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Describe limites y fuentes; no agrega requisitos."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "line": 18,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Describe limites y fuentes; no agrega requisitos."
+    }
+  ],
+  "deferred_sections": 2,
+  "open_questions": [],
+  "unresolved_decisions": 0
+}

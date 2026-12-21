@@ -1,0 +1,60 @@
+{
+  "generated_by": "mcpee",
+  "approvals": {
+    "specification": {
+      "reviewer": "Sertxito",
+      "sha256": "007ad0660bb33d2f3b48c4143aeb7d5765ce21bac238367afbb631059e85c6e6",
+      "approved_at": "2026-12-02T20:01:15.412Z",
+      "validation_source": "human-review",
+      "instruction_report": ".mcpee/reports/specification-approvals/434b1524-d314-4e6f-818d-c10e650a5c5d.json",
+      "snapshot": "docs/specifications/approved/estabilizacion-flujos-mcpee/history/specification-591eb250-02ad-4a7b-9782-407c4b0f9815.json",
+      "relocation": ".mcpee/reports/specification-moves/962bca2f-8865-4d80-a55b-3f6115672283.json"
+    },
+    "plan": {
+      "reviewer": "Sertxito",
+      "sha256": "541a3d602086dcc65466cfb3cdc4559656093f6884a9bccff4f8feebcc2ec4c7",
+      "approved_at": "2026-12-02T22:39:48.259Z",
+      "validation_source": "human-review",
+      "specification_sha256": "007ad0660bb33d2f3b48c4143aeb7d5765ce21bac238367afbb631059e85c6e6",
+      "snapshot": "docs/specifications/approved/estabilizacion-flujos-mcpee/history/plan-90cda72e-6c7d-45a4-a49f-ae9b1c4ab343.json"
+    },
+    "tasks": {
+      "reviewer": "Sertxito",
+      "sha256": "27e7d68d98928d236f074ce547618d116a95510b54df3599634ca68fb06096e5",
+      "approved_at": "2026-12-03T12:44:28.856Z",
+      "validation_source": "human-review",
+      "specification_sha256": "007ad0660bb33d2f3b48c4143aeb7d5765ce21bac238367afbb631059e85c6e6",
+      "plan_sha256": "541a3d602086dcc65466cfb3cdc4559656093f6884a9bccff4f8feebcc2ec4c7",
+      "snapshot": "docs/specifications/approved/estabilizacion-flujos-mcpee/history/tasks-52b0fc9a-f03d-4e14-a202-b0054b53ae36.json"
+    }
+  },
+  "transitions": [
+    {
+      "from": null,
+      "to": "proposed",
+      "reason": "source-bound-specification-authored",
+      "at": "2026-12-02T19:50:38.432Z"
+    },
+    {
+      "from": "proposed",
+      "to": "reviewed",
+      "at": "2026-12-02T20:01:14.729Z",
+      "report": ".mcpee/reports/specification-moves/515d68b4-c36b-4dbf-9f5b-704b7afe2aa0.json",
+      "reason": "specification-review"
+    },
+    {
+      "from": "reviewed",
+      "to": "approved",
+      "at": "2026-12-02T20:01:15.871Z",
+      "report": ".mcpee/reports/specification-moves/962bca2f-8865-4d80-a55b-3f6115672283.json",
+      "reason": "explicit-specification-approval",
+      "reviewer": "Sertxito"
+    }
+  ],
+  "document_review": {
+    "reviewer": "Sertxito",
+    "sha256": "007ad0660bb33d2f3b48c4143aeb7d5765ce21bac238367afbb631059e85c6e6",
+    "reviewed_at": "2026-12-02T20:01:14.312Z",
+    "relocation": ".mcpee/reports/specification-moves/962bca2f-8865-4d80-a55b-3f6115672283.json"
+  }
+}

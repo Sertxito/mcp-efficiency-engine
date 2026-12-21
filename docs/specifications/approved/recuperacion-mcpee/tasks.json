@@ -1,0 +1,41 @@
+{
+  "title": "Implementacion de recuperacion local",
+  "specification_sha256": "419e316bef9fc83720898ce58ff6d730ba53e7f6dd2946e54e524fa5ce7140b0",
+  "plan_sha256": "051a54c166148c2c6934c0bff3a9aee24fdda165678bd92df3e7d4c644bade2f",
+  "tasks": [
+    {
+      "id": "TASK-001",
+      "description": "Ofrecer continuacion local explicita sin eludir autorizaciones y verificar las instrucciones generadas.",
+      "kind": "implementation",
+      "use_cases": [
+        "UC-001"
+      ],
+      "paths": [
+        "packages/copilot-renderer/src/render.js",
+        "tests/project.test.js"
+      ],
+      "depends_on": [],
+      "checks": [
+        "CHECK-001"
+      ]
+    },
+    {
+      "id": "TASK-002",
+      "description": "Documentar la recuperacion local y sus limitaciones observables.",
+      "kind": "documentation",
+      "use_cases": [
+        "UC-001"
+      ],
+      "paths": [
+        "docs/COPILOT-EXECUTION.md"
+      ],
+      "depends_on": [
+        "TASK-001"
+      ],
+      "checks": [
+        "CHECK-001"
+      ]
+    }
+  ],
+  "open_questions": []
+}

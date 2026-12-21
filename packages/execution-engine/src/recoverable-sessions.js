@@ -3,7 +3,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { redact, readEvents } = require("../../core/src/telemetry");
+const { redact, forEachEvent } = require("../../core/src/telemetry");
 const { renameAtomicSync } = require("../../core/src/atomic-file");
 
 const DIRECTORY = ".mcpee/state/resumable-sessions";
@@ -46,6 +46,8 @@ function readSession(root, sessionId) {
       record.session_id !== sessionId || !["running", "interrupted", "resuming", "completed"].includes(record.status) ||
       !/^[a-f0-9]{64}$/.test(record.task_sha256) ||
       !/^[a-f0-9]{64}$/.test(record.execution_sha256) ||
+      (Object.hasOwn(record, "origin_task_sha256") &&
+        !/^[a-f0-9]{64}$/.test(record.origin_task_sha256)) ||
       typeof record.workflow_id !== "string" || typeof record.agent_id !== "string" ||
       typeof record.model !== "string" ||
       (["running", "resuming"].includes(record.status) &&
@@ -71,9 +73,52 @@ function writeSession(filename, record) {
   }
 }
 
+function withSessionAdmission(root, action) {
+  const { ensureDirectory, projectPath } = require("../../spec-engine/src/brownfield");
+  const runs = projectPath(root, ".mcpee/state/runs");
+  const existed = fs.existsSync(runs);
+  ensureDirectory(root, ".mcpee/state/runs");
+  const lock = projectPath(root, ".mcpee/state/runs/admission.lock");
+  let descriptor;
+  try {
+    descriptor = fs.openSync(lock, "wx", 0o600);
+  } catch (error) {
+    if (error.code === "EEXIST") throw new Error("MCPEE admission is busy; retry the session after the current operation finishes.");
+    throw error;
+  }
+  try {
+    fs.writeFileSync(descriptor, JSON.stringify({ generated_by: "mcpee", owner_pid: process.pid, kind: "session-admission" }));
+    return action();
+  } finally {
+    fs.closeSync(descriptor);
+    fs.unlinkSync(lock);
+    if (!existed) {
+      try {
+        fs.rmdirSync(runs);
+      } catch (error) {
+        if (!["ENOTEMPTY", "ENOENT"].includes(error.code)) throw error;
+      }
+    }
+  }
+}
+
 function createSessionRecord(root, input) {
+  return withSessionAdmission(root, () => createSessionRecordUnlocked(root, input));
+}
+
+function createSessionRecordUnlocked(root, input) {
+  const archived = require("../../spec-engine/src/archive").activeArchives(root);
+  if (archived.length && typeof input.context !== "string") {
+    throw new Error("Session context is required when specification archives exist; route the task again.");
+  }
+  if (archived.some(item => item.moves.some(move => input.context.includes(move.from) ||
+      input.context.includes(move.from.replace(/\//g, "\\")) || input.context.includes(encodeURI(move.from))))) {
+    throw new Error("Session context references archived specification paths; route the task again or restore the archive.");
+  }
   if (!/^[a-f0-9]{64}$/.test(input.task_sha256) ||
       !/^[a-f0-9]{64}$/.test(input.execution_sha256) ||
+      (input.origin_task_sha256 !== undefined &&
+        !/^[a-f0-9]{64}$/.test(input.origin_task_sha256)) ||
       typeof input.workflow_id !== "string" || typeof input.agent_id !== "string" ||
       typeof input.model !== "string") {
     throw new Error("Cannot record an SDK session without complete execution identity hashes and route metadata.");
@@ -98,6 +143,7 @@ function createSessionRecord(root, input) {
     status: "running", task_sha256: input.task_sha256,
     execution_sha256: input.execution_sha256, workflow_id: input.workflow_id,
     agent_id: input.agent_id, model: input.model, trace_id: input.trace_id,
+    ...(input.origin_task_sha256 ? { origin_task_sha256: input.origin_task_sha256 } : {}),
     changed_paths: changedPaths,
     attempts: 0, owner_pid: process.pid,
     started_at: new Date().toISOString(), updated_at: new Date().toISOString(),
@@ -107,6 +153,10 @@ function createSessionRecord(root, input) {
 }
 
 function acquireSession(root, sessionId, input) {
+  return withSessionAdmission(root, () => acquireSessionUnlocked(root, sessionId, input));
+}
+
+function acquireSessionUnlocked(root, sessionId, input) {
   const { filename, record } = readSession(root, sessionId);
   const lock = `${filename}.lock`;
   let descriptor;
@@ -127,8 +177,7 @@ function acquireSession(root, sessionId, input) {
     } catch (probe) {
       if (probe.code !== "ESRCH") throw probe;
     }
-    fs.unlinkSync(lock);
-    descriptor = fs.openSync(lock, "wx", 0o600);
+    throw new Error("The resume admission lock owner was not found. Inspect the lock and session journal; remove the lock only after verifying ownership and obtaining authorization.");
   }
   fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, session_id: sessionId }));
   const lockIdentity = fs.fstatSync(descriptor);
@@ -141,6 +190,11 @@ function acquireSession(root, sessionId, input) {
     }
   };
   try {
+    const archived = require("../../spec-engine/src/archive").activeArchives(root)
+      .find(item => item.blocked_sessions.includes(sessionId));
+    if (archived) {
+      throw new Error(`This interrupted session may use archived specification ${archived.slug}. Restore it before resuming; the session has not been changed.`);
+    }
     if (record.status === "running" || record.status === "resuming") {
       try {
         process.kill(record.owner_pid, 0);
@@ -158,12 +212,23 @@ function acquireSession(root, sessionId, input) {
       task_sha256: expectedTask, workflow_id: input.workflow_id, agent_id: input.agent_id,
       prompt_sha256: input.prompt_sha256, model: input.model,
     }));
-    const sameTask = record.task_sha256 === expectedTask && record.workflow_id === input.workflow_id &&
+    const sameRoute = record.workflow_id === input.workflow_id &&
       record.agent_id === input.agent_id && record.model === input.model;
+    const originTaskMatches = typeof input.origin_task_sha256 === "string"
+      ? record.origin_task_sha256
+        ? record.origin_task_sha256 === input.origin_task_sha256
+        : matchesLegacyOriginTask(root, record, input.origin_task_sha256)
+      : record.task_sha256 === expectedTask;
+    const sameTask = sameRoute && (record.task_sha256 === expectedTask || originTaskMatches);
     let sameExecution = record.execution_sha256 === expectedExecution;
     if (sameTask && !sameExecution && typeof input.prompt === "string") {
-      const original = readEvents(root).find(event => event.event_name === "copilot.execution.started" &&
-        event.session_id === sessionId && event.trace_id === record.trace_id && typeof event.payload?.prompt === "string");
+      let original = null;
+      forEachEvent(root, event => {
+        if (!original && event.event_name === "copilot.execution.started" &&
+            event.session_id === sessionId && event.trace_id === record.trace_id && typeof event.payload?.prompt === "string") {
+          original = event;
+        }
+      });
       if (original) {
         const originalExecution = hash(JSON.stringify({
           task_sha256: expectedTask, workflow_id: input.workflow_id, agent_id: input.agent_id,
@@ -208,6 +273,26 @@ function updateSession(lease, status, details = {}) {
   writeSession(lease.filename, lease.record);
 }
 
+function matchesLegacyOriginTask(root, record, originTaskSha) {
+  if (!/^[a-f0-9]{64}$/.test(originTaskSha)) return false;
+  const directory = path.join(root, ".mcpee", "state", "runs");
+  let entries;
+  try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
+  catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    let state;
+    try { state = JSON.parse(fs.readFileSync(path.join(directory, entry.name), "utf8")); }
+    catch { continue; }
+    if (state.trace_id === record.trace_id && state.task_sha256 === originTaskSha) return true;
+  }
+  return false;
+}
+
 module.exports = {
   acquireSession, createSessionRecord, hash, promptIdentity, updateSession, readSession,
+  matchesLegacyOriginTask,
 };

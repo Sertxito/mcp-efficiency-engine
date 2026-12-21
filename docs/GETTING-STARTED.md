@@ -34,13 +34,13 @@ why MCPEE manages its own isolated Python runtime instead of requiring one.
 Global installation (recommended):
 
 ```sh
-npm install --global mcp-efficiency-engine@0.1.48
+npm install --global mcp-efficiency-engine@0.1.49
 ```
 
 Run a pinned version without installing globally:
 
 ```sh
-npx --package=mcp-efficiency-engine@0.1.48 mcpee init --project C:\path\to\project
+npx --package=mcp-efficiency-engine@0.1.49 mcpee init --project C:\path\to\project
 ```
 
 The npm package is `mcp-efficiency-engine`. It installs two equivalent
@@ -50,7 +50,7 @@ If npm reports that the Copilot SDK's native `koffi` dependency has a blocked
 install script, allow only that dependency:
 
 ```sh
-npm install --global mcp-efficiency-engine@0.1.48 --allow-scripts=koffi
+npm install --global mcp-efficiency-engine@0.1.49 --allow-scripts=koffi
 ```
 
 This does not enable install scripts globally. A successful `mcpee help`
@@ -74,8 +74,8 @@ never overwrites user-owned files. In one run it:
    and the approval hook. An older MCPEE hook is replaced, or a missing
    `preToolUse` registration added, only after you approve it; other configured
    hooks are preserved.
-2. Detects the project's stack and decides between **brownfield** and
-   **greenfield** (see the next section).
+2. On the first startup, chooses **brownfield** or **greenfield** from existing
+   code or an explicit mode, and detects the project's stack (see below).
 3. Installs the full catalog locally by default for new projects: agents, skills, workflows, patterns,
    playbooks, technical guidance, scorecards, evaluation cases, prompt examples
    and templates. The selection and its evidence are recorded in
@@ -153,23 +153,38 @@ The terminal prompt returns as soon as the final status is printed.
 
 ## How MCPEE chooses brownfield or greenfield
 
-You do not choose a mode. `init` scans the project (skipping VCS, dependency,
-generated and build directories) and decides automatically:
+By default, `init` scans the project (skipping VCS, dependency, generated and
+build directories) and chooses an authoring path automatically:
 
 | Project contains | Mode | What `init` does |
 |---|---|---|
-| Source-code files (for example `.cs`, `.ts`, `.js`, `.py`, `.java`, `.go`, `.vue`) or a `package.json` | **Brownfield** | Installs the full local catalog for new projects, detects the stack for task context, extracts specification proposals from the existing code and tests, and generates validation workflows from the project's checks. |
-| No code files and no `package.json` (for example an empty folder or only documents) | **Greenfield** | Installs the full local catalog for new projects, without a capability preset menu or an invented stack. Use `--agents` to limit agents explicitly. Specifications start from the requirements you write. |
+| Source-code files (for example `.cs`, `.ts`, `.js`, `.py`, `.java`, `.go`, `.vue`) | **Brownfield** | Indexes existing sources, creates static evidence inventories and attempts source-bound functional authoring after readiness checks. |
+| No code files (for example an empty folder, a manifest or only documents) | **Greenfield** | Installs the catalog without automatic brownfield authoring. Specifications start from the requirements you write. |
 
 Supported stack signals include C#/.NET, Python, Node.js, TypeScript, Angular,
 React, Vue, SQL, Cosmos DB, Azure, Bicep, AWS, Terraform and YAML pipelines.
 Code in another language still counts as code (brownfield); it does not limit
 which catalog assets are available locally.
 
-The decision is not permanent. When a greenfield project gains code, run
-`mcpee init` again to detect the new stack, or add assets with
-`mcpee capabilities install <id>`. `mcpee explain` shows the detected stack and
-selected capabilities at any time.
+The startup decision is recorded before setup. A failed or interrupted startup
+retries the same path; after completion, repeating `init` refreshes setup but
+does not repeat automatic functional authoring, even if code or configuration
+changes. Brownfield `--prepare-only` leaves authoring pending; run `init`
+without it to complete startup. `mcpee brownfield` can author explicitly but
+does not complete the pending initialization record. Older
+initialized projects without a startup record are conservatively treated as
+already started. Use `mcpee capabilities install <id>` to add assets;
+`mcpee explain` shows the current stack and selected capabilities.
+
+The initial path is detected from the presence of code, not selected through
+`project.mode`. That legacy setting does not override detection or change a
+pending or completed startup.
+Thereafter `sync` indexes changes and, after source-transfer approval, authors
+functional proposals for newly observed or changed sources regardless of
+startup mode. Existing specifications are preserved; proposals are not
+approved or authoritative. Unchanged sources are not authored again. A
+removed source or denied transfer is reported as incomplete and requires
+review.
 
 ## Brownfield: existing code
 
@@ -192,8 +207,8 @@ selected capabilities at any time.
    `mcpee explain`. Adjust the selection with `mcpee capabilities list` and
    `mcpee capabilities install|remove <id>`.
 3. **Read the functional proposals.** Start at `docs/README.md`, then
-   `docs/specifications/README.md`; short capability-named files are under
-   `docs/specifications/proposed/<feature>/`. Source-linked code/document
+   `docs/specifications/README.md`; numbered case files are directly under
+   `docs/specifications/proposed/`. Source-linked code/document
    differences remain visible questions, not automatically settled requirements.
    The separate extraction index under
    `docs/generated/specification-evidence/reviews/<snapshot>/index.md`. Inventories are grouped by
@@ -204,9 +219,18 @@ selected capabilities at any time.
    Retrieve the exact source-bound tasks at any time with
    `mcpee specs scopes --json`. After a source change, run `mcpee sync` and
    regenerate scopes before authoring; stale tasks are rejected.
-4. **Review and approve what is correct.** Use `specs review` for review without
-   approval, or `specs approve --stage specification` with the exact current
-   digest to establish a source of truth. For historical inventory-based
+4. **Review and approve what is correct.** Use `mcpee_specs_status` to see
+   numbered cases and their current hashes. Explicitly review selected P IDs,
+   approve selected R IDs and prepare selected A IDs for implementation with
+   the numbered proposal tools. Approval permits implementation; a case becomes
+   a source of truth only after implementation verification. Other cases are
+   not reviewed or approved; `case_reviews[].path` gives the current location.
+   Existing
+   unnumbered cases can first be registered without approving them. See the
+   [incremental lifecycle](BROWNFIELD-SPECS.md#names-and-navigation).
+   Whole-feature `specs review` and `specs approve --stage specification` remain
+   available when the owner explicitly selects the complete feature.
+   For historical inventory-based
    contracts only, the compatibility command remains:
    content:
 
@@ -214,8 +238,8 @@ selected capabilities at any time.
    mcpee specs ratify --slug <id> --reviewer <name> --confirm-sha256 <digest>
    ```
 
-   The approved specification moves under `docs/specifications/approved/` and is
-   included in every later Copilot request. See
+   A ratified legacy inventory does not become a current specification without
+   implementation verification. See
    [Brownfield specification discovery](BROWNFIELD-SPECS.md).
 5. **Check validation.** Review the generated specs under `.mcpee/workflows/`.
    If `init` reported that no supported check was found, add one (see
@@ -241,8 +265,8 @@ business intent. Requirements come first:
    flows, alternatives, rules, acceptance criteria and open decisions.
    MCPEE validates structure, source quotes and declared section coverage,
    then saves a human-readable product index and one independent specification
-   per use case under `docs/specifications/proposed/<feature>/`, moving the
-   bundle to `reviewed/` after automatic structural validation. Open
+   per use case under `docs/specifications/proposed/`. Automatic
+   structural validation does not record human review or move the bundle. Open
    `docs/README.md` as the entry point, then `docs/specifications/README.md`
    for every atomic specification and its state. Each case includes one goal,
    actor, trigger, preconditions, main flow, alternatives, postconditions,
@@ -270,7 +294,7 @@ business intent. Requirements come first:
    use `mcpee_specs_status` then `mcpee_specs_approve` with current digests.
    No per-proposal confirmation is needed. The CLI batch equivalent is
    `mcpee specs approve --all-current --reviewer "<owner>" --reason "Approve these specifications"`.
-   Approval records the proposed/reviewed/approved transitions and exact artifact snapshots.
+   Approval records the actual state transitions and exact artifact snapshots.
    Tasks and implementation require explicit approval; passing recorded checks
    does not approve requirements or establish full product acceptance.
 5. **Plan and decompose.** Author `plan.md` in the same feature bundle against the validated
@@ -426,7 +450,7 @@ No agents, workflows, tool downloads or model calls are executed by this command
 | `docs/README.md` | First place to look for project knowledge; links specifications and generated documentation |
 | `docs/generated/` | Source-linked evidence maps and `specification-evidence/` inventories, not automatic sources of truth |
 | `docs/specifications/README.md` | Every specification, its state, source-of-truth status and implementation verification |
-| `docs/specifications/<state>/<feature>/` | Physical `proposed`, `reviewed`, `approved` states for both source modes. `spec.md`, short atomic capability names (e.g. `about-us-staff.md`), structured source-bound specification, decisions, plan/tasks and review bindings move together. UC IDs remain internal references. |
+| `docs/specifications/<state>/` | Numbered case files advance independently through `proposed`, `reviewed` and `approved`; verified ESPEC cases are in `current`. Feature bundles retain their overview, decisions and plans. UC IDs remain internal references. |
 | Legacy `specs/`, `.mcpee/specs/proposed/` | `specs migrate` moves supported content into `docs/`, preserving reviews and provenance without inventing authority. |
 
 Existing user files at generated paths are never overwritten. Stale generated

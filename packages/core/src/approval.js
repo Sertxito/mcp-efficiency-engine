@@ -28,9 +28,13 @@ const READ_ONLY_TOOL_CALLS = new Set([
 ]);
 
 const INTERNAL_MCPEE_TOOLS = new Set(["mcpee_run", "mcpee_run_status", "mcpee_run_cancel", "mcpee_specs_status",
-  "mcpee_specs_decide", "mcpee_specs_revise_decision", "mcpee_specs_approve"]);
+  "mcpee_specs_decide", "mcpee_specs_revise_decision", "mcpee_specs_register_proposals",
+  "mcpee_specs_review_proposals", "mcpee_specs_approve_proposals", "mcpee_specs_publish_proposals",
+  "mcpee_specs_review", "mcpee_specs_approve"]);
+const READ_ONLY_MCPEE_TOOLS = new Set(["mcpee_repository_status", "mcpee_specs_reconcile_preview", "mcpee_specs_coverage_preview"]);
 const MANUAL_REVIEW_TOOLS = new Set(["mcpee_specs_manual_preview", "mcpee_specs_manual_review",
-  "mcpee_specs_drift_preview", "mcpee_specs_drift_review"]);
+  "mcpee_specs_drift_preview", "mcpee_specs_drift_review", "mcpee_specs_reconcile_confirm",
+  "mcpee_specs_reconcile_delegate", "mcpee_specs_reconcile_delegated"]);
 
 function isInternalMcpeeTool(toolName, tools = INTERNAL_MCPEE_TOOLS) {
   const name = String(toolName || "").toLowerCase();
@@ -68,6 +72,7 @@ function projectRelativePath(projectRoot, value) {
 function taskScopedWriteTargets(projectRoot, input) {
   let args = input?.toolArgs ?? input?.tool_args ?? input?.tool_input ?? input?.arguments;
   const paths = new Set();
+  const additions = new Set();
   let invalidTarget = false;
   let destructivePatch = false;
   let foundTarget = false;
@@ -79,6 +84,7 @@ function taskScopedWriteTargets(projectRoot, input) {
       return;
     }
     paths.add(normalized);
+    return normalized;
   };
   const addPatch = (text) => {
     if (typeof text !== "string") {
@@ -89,7 +95,8 @@ function taskScopedWriteTargets(projectRoot, input) {
     if (!matches.length) invalidTarget = true;
     for (const match of matches) {
       if (match[1] === "Delete") destructivePatch = true;
-      addPath(match[2]);
+      const sourcePath = addPath(match[2]);
+      if (match[1] === "Add" && sourcePath) additions.add(sourcePath);
     }
     if (/^\*\*\* Move to: /m.test(text)) destructivePatch = true;
   };
@@ -117,7 +124,7 @@ function taskScopedWriteTargets(projectRoot, input) {
     }
   }
   if (typeof args !== "string") visit(args);
-  return { paths: [...paths].sort(), invalidTarget: invalidTarget || !foundTarget, destructivePatch };
+  return { paths: [...paths].sort(), additions: [...additions], invalidTarget: invalidTarget || !foundTarget, destructivePatch };
 }
 
 function projectPathHasSymlink(projectRoot, relativePath) {
@@ -140,8 +147,10 @@ function isTaskScopedLocalWrite(input, options = {}) {
   if (!TASK_SCOPED_FILE_TOOL.test(toolName) || HIGH_IMPACT_TASK.test(options.task || "")) return false;
   if (typeof options.task === "string" &&
       (!TASK_WRITE_INTENT.test(options.task) || READ_ONLY_TASK.test(options.task))) return false;
-  const { paths, invalidTarget, destructivePatch } = taskScopedWriteTargets(projectRoot, input);
+  const { paths, additions, invalidTarget, destructivePatch } = taskScopedWriteTargets(projectRoot, input);
   if (!paths.length || invalidTarget || destructivePatch) return false;
+  if (additions.some((sourcePath) => fs.existsSync(path.join(projectRoot, sourcePath)) &&
+      !GENERATED_ARTIFACT_PATH.test(sourcePath))) return false;
   if (options.newFilesOnly === true && paths.some((sourcePath) =>
     fs.existsSync(path.join(projectRoot, sourcePath)) && !GENERATED_ARTIFACT_PATH.test(sourcePath))) return false;
   if (/^(?:write_file|create_file)$/i.test(toolName) &&
@@ -236,7 +245,9 @@ function assessCopilotToolCall(input, options = {}) {
   let requiresApproval = true;
   let reason = "This tool is not on MCPEE's verified read-only allowlist.";
 
-  if (options.canonicalImplementation &&
+  if (isInternalMcpeeTool(toolName, READ_ONLY_MCPEE_TOOLS)) {
+    return { decision: "allow", reason: "Read-only MCPEE inspection; no approval is recorded." };
+  } else if (options.canonicalImplementation &&
       (isInternalMcpeeTool(toolName) || isInternalMcpeeTool(toolName, MANUAL_REVIEW_TOOLS))) {
     return { decision: "deny", reason: "MCPEE owns canonical lifecycle and verification. Continue implementing the tasks without invoking nested MCPEE tools." };
   } else if (isInternalMcpeeTool(toolName)) {
@@ -244,6 +255,8 @@ function assessCopilotToolCall(input, options = {}) {
       decision: "allow",
       reason: "Internal MCPEE task transport/status/cancellation; nested actions retain their own approval checks.",
     };
+  } else if (toolName === "ask_user" || toolName === "task_complete") {
+    return { decision: "allow", reason: "Native user interaction or task completion; no separate MCPEE approval is required." };
   } else if (READ_ONLY_TOOL_CALLS.has(toolName)) {
     requiresApproval = false;
     reason = "Recognized read-only Copilot tool.";
@@ -280,7 +293,9 @@ function assessCopilotToolCall(input, options = {}) {
   if (options.taskScopedWrites === true && isTaskScopedLocalWrite(input, options)) {
     return {
       decision: "allow",
-      reason: "Task-scoped in-project file change; per-file approval is not required.",
+      reason: typeof options.task === "string"
+        ? "Task-scoped in-project file change; per-file approval is not required."
+        : "Ordinary in-project file change; the host remains responsible for task intent and its own permissions.",
       taskScopedWrite: true,
     };
   }

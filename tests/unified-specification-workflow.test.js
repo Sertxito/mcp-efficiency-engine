@@ -8,7 +8,7 @@ const crypto = require("node:crypto");
 const { after, test } = require("node:test");
 const { initializeProject } = require("../packages/core/src/project");
 const { syncProject, searchKnowledge } = require("../packages/source-engine/src/sync");
-const { prepareFunctionalSources, publishFunctionalSpec, validateFunctionalSpec } = require("../packages/spec-engine/src/functional");
+const { prepareFunctionalSources, publishFunctionalSpec, publishFunctionalSpecWithApproval, validateFunctionalSpec } = require("../packages/spec-engine/src/functional");
 const { prepareApprovedSpecContext } = require("../packages/spec-engine/src/brownfield");
 const { featureStatus, canonicalArtifacts, advanceValidatedStages, resolveDecision, workspace, approveStage, approveSpecifications, currentDigest } = require("../packages/spec-engine/src/lifecycle");
 const { validatePhase, publishPhase, publishPhaseWithApproval, renderPhase, recoverAuthoring, prepareImplementationValidation } = require("../packages/spec-engine/src/phases");
@@ -125,7 +125,7 @@ async function execute(root, task, plan, responses, prompts = [], options = {}) 
 test("greenfield and brownfield use identical validated final artifacts and cover all selected source categories", () => {
   for (const brownfield of [false, true]) {
     const { root, sources, document, plan } = fixture({ brownfield });
-    assert.equal(plan.functional_specification.mode, brownfield ? "brownfield" : "greenfield");
+    assert.equal(plan.functional_specification.mode, "source-based");
     if (brownfield) {
       assert.ok(plan.knowledge.some(source => source.source_path === "src/catalog.js"));
       assert.ok(plan.knowledge.some(source => source.source_path === "tests/catalog.test.js"));
@@ -147,7 +147,8 @@ test("greenfield and brownfield use identical validated final artifacts and cove
     assert.equal(status.implementation_verified, false);
     const markdown = fs.readFileSync(path.join(root, workspace(document.slug, root), "tasks.md"), "utf8");
     assert.ok(markdown.indexOf("**TASK-001**") < markdown.indexOf("**TASK-002**"));
-    for (const name of ["spec.md", "catalog-search.md", "specification.json", "manifest.json", "decisions.json",
+    assert.ok(fs.existsSync(path.join(root, status.case_reviews.find(item => item.id === "UC-001").path)));
+    for (const name of ["spec.md", "specification.json", "manifest.json", "decisions.json",
       "decisions.md", "lifecycle.json", "plan.md", "plan.json", "tasks.md", "tasks.json"]) {
       assert.ok(fs.existsSync(path.join(root, workspace(document.slug, root), name)), name);
     }
@@ -169,7 +170,7 @@ test("graph, lexical and embedding chunks share canonical identity and hashes, e
     assert.equal(node.sha256, artifact.sha256);
     assert.equal(lexical.sha256, artifact.sha256);
     assert.equal(node.source_id, lexical.source_id);
-    assert.equal(node.authority, "approved-specification");
+    assert.equal(node.authority, "draft-specification");
     for (const chunk of chunkDocument(root, lexical)) {
       assert.equal(chunk.source_id, lexical.source_id);
       assert.equal(chunk.source_sha256, node.sha256);
@@ -183,13 +184,126 @@ test("graph, lexical and embedding chunks share canonical identity and hashes, e
   assert.ok(!rerouted.knowledge.some(item => item.source_path.startsWith("docs/specifications/")));
 });
 
-test("unresolved decisions block automation; explicit resolution advances without a second approval", () => {
+test("automatic advancement refreshes retrieval once for multiple validated stages", () => {
+  const { root, sources, document } = fixture();
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  publishPhase(root, document.slug, "plan", JSON.stringify(technicalPlan(root, { approveRequirements: false })));
+  const lifecyclePath = path.join(root, workspace(document.slug, root), "lifecycle.json");
+  const lifecycle = JSON.parse(fs.readFileSync(lifecyclePath, "utf8"));
+  delete lifecycle.approvals.specification;
+  delete lifecycle.approvals.plan;
+  fs.writeFileSync(lifecyclePath, JSON.stringify(lifecycle));
+  const graphifyState = path.join(root, ".mcpee/state/graphify.json");
+  const graphifyBefore = JSON.stringify({ generated_by: "mcpee", status: "ready", marker: "existing graph" });
+  fs.writeFileSync(graphifyState, graphifyBefore);
+  const sync = require("../packages/source-engine/src/sync");
+  const original = sync.syncProject;
+  let calls = 0;
+  sync.syncProject = (...args) => {
+    calls += 1;
+    assert.equal(args[1].renderCatalog, false);
+    assert.equal(args[1].updateGraphify, false);
+    return original(...args);
+  };
+  let status;
+  try {
+    status = advanceValidatedStages(root, document.slug);
+  } finally {
+    sync.syncProject = original;
+  }
+  assert.equal(calls, 1);
+  assert.equal(status.reviews.specification.validation, "machine-validated");
+  assert.equal(status.reviews.plan.validation, "machine-validated");
+  assert.equal(status.specification_approved, false);
+  assert.equal(fs.readFileSync(graphifyState, "utf8"), graphifyBefore);
+  const graph = read(root, ".mcpee/graphs/unified/graph.json");
+  assert.ok(graph.nodes.some(node => node.source_path === status.reviews.plan.path));
+
+  const reset = JSON.parse(fs.readFileSync(lifecyclePath, "utf8"));
+  delete reset.approvals.specification;
+  delete reset.approvals.plan;
+  fs.writeFileSync(lifecyclePath, JSON.stringify(reset));
+  const planPath = path.join(root, workspace(document.slug, root), "plan.json");
+  const invalidPlan = JSON.parse(fs.readFileSync(planPath, "utf8"));
+  invalidPlan.design = [];
+  fs.writeFileSync(planPath, JSON.stringify(invalidPlan));
+  calls = 0;
+  sync.syncProject = (...args) => { calls += 1; return original(...args); };
+  try {
+    assert.throws(() => advanceValidatedStages(root, document.slug));
+  } finally {
+    sync.syncProject = original;
+  }
+  assert.equal(calls, 1, "A completed earlier stage must be indexed even if the next stage fails.");
+  assert.equal(featureStatus(root, document.slug).reviews.specification.validation, "machine-validated");
+});
+
+test("resolved decisions block automation until a confirmed specification revision reconciles them", async () => {
   const { root, sources, document } = fixture({ question: true });
   publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
   assert.equal(featureStatus(root, document.slug).next, "clarify");
-  resolveDecision(root, { slug: document.slug, id: "Q-001",
+  const decided = resolveDecision(root, { slug: document.slug, id: "Q-001",
     answer: "The catalog owner chooses and publishes the availability policy.", reviewer: "Product owner" });
-  assert.equal(featureStatus(root, document.slug).next, "author-plan");
+  assert.equal(decided.pending_decisions, 0);
+  assert.equal(decided.unreconciled_decisions, 1);
+  assert.equal(decided.next, "reconcile-decisions");
+  assert.throws(() => approveStage(root, { slug: document.slug, reviewer: "Product owner",
+    confirmSha256: decided.reviews.specification.sha256 }), /Reconcile resolved decisions/);
+  const partial = require("../packages/spec-engine/src/lifecycle").reviewSpecification(root, {
+    slug: document.slug, reviewer: "Product owner", confirmSha256: decided.reviews.specification.sha256,
+    caseIds: ["UC-001"],
+  });
+  assert.equal(partial.case_reviews[0].reviewed, true);
+  assert.equal(partial.unreconciled_decisions, 1);
+  assert.throws(() => approveSpecifications(root, {
+    specifications: [{ slug: document.slug, sha256: decided.reviews.specification.sha256 }],
+    reviewer: "Product owner", reason: "Approve the current specification.",
+  }), /unresolved requirements/);
+
+  const revised = structuredClone(document);
+  revised.open_questions = [];
+  revised.scope.push("The catalog owner chooses and publishes the availability policy.");
+  revised.use_cases[0].rules.push("The catalog availability policy is chosen and published by its owner.");
+  revised.decision_reconciliation = [{
+    id: "Q-001",
+    targets: [{
+      use_case_id: "UC-001",
+      requirement: "The catalog availability policy is chosen and published by its owner.",
+    }],
+  }];
+  const reconciled = await publishFunctionalSpecWithApproval(root, JSON.stringify(revised), sources, {},
+    async revision => {
+      assert.equal(revision.stage, "specification");
+      return true;
+    });
+  assert.equal(reconciled.lifecycle.unreconciled_decisions, 0);
+  assert.equal(reconciled.lifecycle.next, "author-plan");
+  const [history] = JSON.parse(fs.readFileSync(path.join(root, workspace(document.slug, root), "decisions.json"), "utf8"));
+  assert.equal(history.status, "historical");
+  assert.equal(history.historical_reason, "reconciled-into-current-specification");
+  assert.deepEqual(history.reconciled_to, revised.decision_reconciliation[0].targets);
+  assert.equal(history.answer, "The catalog owner chooses and publishes the availability policy.");
+
+  const directory = workspace(document.slug, root);
+  const decisionPath = path.join(root, directory, "decisions.json");
+  const markdownPath = path.join(root, directory, "decisions.md");
+  const originalJson = fs.readFileSync(decisionPath);
+  const originalMarkdown = fs.readFileSync(markdownPath);
+  const decisions = JSON.parse(originalJson);
+  decisions.push({ id: "Q-002", scope: "product", question: "Can the demo use local synthetic data?",
+    answer: "The demo may use local synthetic data.", reviewer: "Product owner", resolution: "resolved" });
+  fs.writeFileSync(decisionPath, `${JSON.stringify(decisions, null, 2)}\n`);
+  fs.writeFileSync(markdownPath, require("../packages/spec-engine/src/lifecycle").renderDecisions(decisions));
+  assert.equal(featureStatus(root, document.slug).unreconciled_decisions, 1);
+  decisions[0].answer = "A different answer that invalidates the historical binding.";
+  fs.writeFileSync(decisionPath, `${JSON.stringify(decisions, null, 2)}\n`);
+  fs.writeFileSync(markdownPath, require("../packages/spec-engine/src/lifecycle").renderDecisions(decisions));
+  const lifecycleApi = require("../packages/spec-engine/src/lifecycle");
+  const feature = lifecycleApi.readFeature(root, document.slug);
+  assert.equal(lifecycleApi.confirmedDecisionReconciliations(root, directory, feature.manifest, feature.lifecycle, decisions).size, 0);
+  fs.writeFileSync(decisionPath, originalJson);
+  fs.writeFileSync(markdownPath, originalMarkdown);
+
   const risk = technicalPlan(root);
   risk.risks = [{ description: "Replacing the production database requires migration authorization.", requires_approval: true,
     approval_action: "migration" }];
@@ -198,9 +312,427 @@ test("unresolved decisions block automation; explicit resolution advances withou
   assert.equal(featureStatus(root, document.slug).reviews.plan.approved, false);
 });
 
+test("confirmed bounded reconciliation preserves the decision register and invalidates stale bindings", async () => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner chooses and publishes the availability policy.", reviewer: "Product owner" });
+  let reviewed = featureStatus(root, document.slug);
+  reviewed = require("../packages/spec-engine/src/lifecycle").reviewSpecification(root, {
+    slug: document.slug, reviewer: "Product owner", confirmSha256: reviewed.reviews.specification.sha256,
+  });
+  assert.equal(reviewed.document_state, "reviewed");
+  assert.equal(reviewed.unreconciled_decisions, 1);
+  assert.equal(reviewed.specification_approved, false);
+  const directory = workspace(document.slug, root);
+  const register = fs.readFileSync(path.join(root, directory, "decisions.json"));
+  const markdown = fs.readFileSync(path.join(root, directory, "decisions.md"));
+  const revised = structuredClone(document);
+  revised.open_questions = [];
+  revised.use_cases[0].rules.push("The catalog owner publishes the availability policy.");
+  revised.decision_reconciliation = [{
+    id: "Q-001", targets: [{ use_case_id: "UC-001",
+      requirement: "The catalog owner publishes the availability policy." }],
+  }];
+  const options = { reconcileDecisionIds: ["Q-001"], reconcileCaseId: "UC-001" };
+  await assert.rejects(publishFunctionalSpecWithApproval(root, JSON.stringify(revised), sources, options,
+    async () => false), /not approved/);
+  assert.equal(featureStatus(root, document.slug).unreconciled_decisions, 1);
+  assert.deepEqual(fs.readFileSync(path.join(root, directory, "decisions.json")), register);
+  const result = await publishFunctionalSpecWithApproval(root, JSON.stringify(revised), sources, options,
+    async () => true);
+  assert.equal(result.lifecycle.unreconciled_decisions, 0);
+  assert.equal(result.lifecycle.specification_approved, false);
+  const currentDirectory = workspace(document.slug, root);
+  assert.equal(result.lifecycle.document_state, "proposed");
+  assert.equal(result.lifecycle.case_reviews[0].reviewed, false);
+  assert.equal(read(root, `${currentDirectory}/lifecycle.json`).document_review_history[0].reviewer, "Product owner");
+  assert.deepEqual(fs.readFileSync(path.join(root, currentDirectory, "decisions.json")), register);
+  assert.deepEqual(fs.readFileSync(path.join(root, currentDirectory, "decisions.md")), markdown);
+  const specificationPath = path.join(root, currentDirectory, "specification.json");
+  const saved = fs.readFileSync(specificationPath);
+  fs.appendFileSync(specificationPath, " ");
+  assert.equal(featureStatus(root, document.slug).unreconciled_decisions, 1);
+  fs.writeFileSync(specificationPath, saved);
+  let status = featureStatus(root, document.slug);
+  status = require("../packages/spec-engine/src/lifecycle").reviewSpecification(root, {
+    slug: document.slug, reviewer: "Product owner", confirmSha256: status.reviews.specification.sha256,
+  });
+  assert.equal(status.unreconciled_decisions, 0);
+  assert.equal(status.specification_approved, false);
+  require("../packages/spec-engine/src/lifecycle").reviseDecision(root, {
+    slug: document.slug, id: "Q-001", answer: "The library director publishes the availability policy.",
+    reviewer: "Product owner", confirmSha256: status.reviews.specification.sha256,
+  });
+  assert.equal(featureStatus(root, document.slug).unreconciled_decisions, 1);
+});
+
+test("MCP reconciliation previews and confirms exact changes without an approval form", async () => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner chooses and publishes the availability policy.", reviewer: "Product owner" });
+  let status = featureStatus(root, document.slug);
+  require("../packages/spec-engine/src/lifecycle").reviewSpecification(root, {
+    slug: document.slug, reviewer: "Product owner", confirmSha256: status.reviews.specification.sha256,
+    caseIds: ["UC-001"],
+  });
+  const directory = workspace(document.slug, root);
+  const register = fs.readFileSync(path.join(root, directory, "decisions.json"));
+  const spec = fs.readFileSync(path.join(root, directory, "specification.json"));
+  const { createMcpServer } = require("../packages/mcp-server/src/server");
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+  const server = createMcpServer({ projectRoot: root, packageRoot: path.resolve(__dirname, ".."),
+    spawnProcess: () => assert.fail("Explicit reconciliation must not launch a model.") });
+  const client = new Client({ name: "reconciliation-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const input = { slug: document.slug, id: "Q-001", case_id: "UC-001", field: "rules",
+    requirement: "The catalog owner publishes the availability policy.",
+    scope_additions: ["The demo may use synthetic catalog data on the local machine."],
+    non_goal_replacements: [{ from: document.non_goals[0],
+      to: "Real account management and lending remain outside this feature." }] };
+  try {
+    const invalid = await client.callTool({ name: "mcpee_specs_reconcile_preview", arguments: {
+      ...input, non_goal_replacements: [{ from: "A nonexistent exclusion cannot be replaced.",
+        to: "A synthetic local demonstration is permitted." }],
+    } });
+    assert.equal(invalid.isError, true);
+    const previewResult = await client.callTool({ name: "mcpee_specs_reconcile_preview", arguments: input });
+    assert.ok(!previewResult.isError, previewResult.content[0].text);
+    const preview = JSON.parse(previewResult.content[0].text);
+    assert.equal(preview.answer, "The catalog owner chooses and publishes the availability policy.");
+    assert.equal(preview.requirement, input.requirement);
+    assert.deepEqual(preview.scope_additions, input.scope_additions);
+    assert.deepEqual(preview.non_goal_replacements, input.non_goal_replacements);
+    assert.equal(preview.review_may_become_stale, true);
+    assert.equal(preview.authorization.requires_human_confirmation, true);
+    assert.equal(preview.authorization.grants_specification_approval, false);
+    assert.deepEqual(fs.readFileSync(path.join(root, directory, "specification.json")), spec);
+    for (const changed of [
+      { ...input, confirm_sha256: "0".repeat(64) },
+      { ...input, requirement: `${input.requirement} Changed.`, confirm_sha256: preview.confirm_sha256 },
+      { ...input, scope_additions: ["A different scope change needs its own confirmation."],
+        confirm_sha256: preview.confirm_sha256 },
+    ]) {
+      const rejected = await client.callTool({ name: "mcpee_specs_reconcile_confirm", arguments: changed });
+      assert.equal(rejected.isError, true);
+      assert.match(rejected.content[0].text, /changed|new preview/i);
+    }
+    const casePath = path.join(root, preview.case_path);
+    const caseBytes = fs.readFileSync(casePath);
+    fs.appendFileSync(casePath, "\nOwner edit\n");
+    const stale = await client.callTool({ name: "mcpee_specs_reconcile_confirm",
+      arguments: { ...input, confirm_sha256: preview.confirm_sha256 } });
+    assert.equal(stale.isError, true);
+    assert.match(stale.content[0].text, /unreviewed edits/i);
+    fs.writeFileSync(casePath, caseBytes);
+    assert.deepEqual(fs.readFileSync(path.join(root, directory, "decisions.json")), register);
+    const result = await client.callTool({ name: "mcpee_specs_reconcile_confirm",
+      arguments: { ...input, confirm_sha256: preview.confirm_sha256 } });
+    assert.ok(!result.isError, result.content[0].text);
+    status = featureStatus(root, document.slug);
+    assert.equal(status.unreconciled_decisions, 0);
+    assert.equal(status.specification_approved, false);
+    assert.equal(status.case_reviews[0].reviewed, false);
+    assert.deepEqual(fs.readFileSync(path.join(root, workspace(document.slug, root), "decisions.json")), register);
+    const revised = read(root, `${workspace(document.slug, root)}/specification.json`);
+    assert.deepEqual(revised.scope, [...document.scope, ...input.scope_additions]);
+    assert.deepEqual(revised.non_goals, [input.non_goal_replacements[0].to]);
+    assert.match(fs.readFileSync(path.join(root, status.case_reviews[0].path), "utf8"),
+      /The demo may use synthetic catalog data on the local machine/);
+    const replay = await client.callTool({ name: "mcpee_specs_reconcile_confirm",
+      arguments: { ...input, confirm_sha256: preview.confirm_sha256 } });
+    assert.equal(replay.isError, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("global reconciliation updates every case and refuses unreviewed case edits", async () => {
+  const { root, sources, document } = fixture({ question: true });
+  const second = structuredClone(document.use_cases[0]);
+  Object.assign(second, { id: "UC-002", slug: "catalog-detail",
+    title: "Inspect public catalog details", goal: "Inspect the details of a public catalog entry." });
+  document.use_cases.push(second);
+  for (const section of document.coverage) section.use_cases.push("UC-002");
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner allows local synthetic catalog data for demonstrations.", reviewer: "Product owner" });
+  const api = require("../packages/spec-engine/src/decision-reconciliation");
+  const selection = { slug: document.slug, id: "Q-001", caseId: "UC-001", field: "rules",
+    requirement: "The catalog demo uses synthetic local data.",
+    scopeAdditions: ["The catalog demo may use synthetic local data."],
+    nonGoalReplacements: [{ from: document.non_goals[0],
+      to: "Real account management and lending remain outside this feature." }] };
+  const otherCase = path.join(root, featureStatus(root, document.slug).case_reviews[1].path);
+  const original = fs.readFileSync(otherCase);
+  fs.appendFileSync(otherCase, "\nAn owner edit must not be overwritten.\n");
+  assert.throws(() => api.previewExplicitReconciliation(root, selection), /unreviewed case edits/);
+  fs.writeFileSync(otherCase, original);
+  const preview = api.previewExplicitReconciliation(root, selection);
+  await api.confirmExplicitReconciliation(root, { ...selection, confirmSha256: preview.confirm_sha256 });
+  const status = featureStatus(root, document.slug);
+  assert.equal(status.unreconciled_decisions, 0);
+  assert.equal(status.specification_approved, false);
+  for (const item of status.case_reviews) {
+    const text = fs.readFileSync(path.join(root, item.path), "utf8");
+    assert.match(text, /The catalog demo may use synthetic local data/);
+    assert.doesNotMatch(text, /Private account management and lending are outside this feature/);
+  }
+});
+
+test("case-scoped decisions cannot alter global scope", () => {
+  const { root, sources, document } = fixture();
+  document.use_cases[0].open_questions.push("May the catalog demo use local synthetic data?");
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog demo may use local synthetic data.", reviewer: "Product owner" });
+  assert.throws(() => require("../packages/spec-engine/src/decision-reconciliation")
+    .previewExplicitReconciliation(root, { slug: document.slug, id: "Q-001", caseId: "UC-001",
+      field: "rules", requirement: "The catalog demo uses synthetic local data.",
+      scopeAdditions: ["The catalog demo may use synthetic local data."] }),
+  /Global scope changes require a product-scoped decision/);
+});
+
+test("global reconciliation never revises an approved specification in place", () => {
+  const { root, sources, document } = fixture();
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  technicalPlan(root);
+  const before = featureStatus(root, document.slug);
+  assert.equal(before.specification_approved, true);
+  assert.throws(() => require("../packages/spec-engine/src/decision-reconciliation")
+    .previewExplicitReconciliation(root, { slug: document.slug, id: "Q-001", caseId: "UC-001",
+      field: "rules", requirement: "The catalog demo uses synthetic local data.",
+      scopeAdditions: ["The catalog demo may use synthetic local data."] }),
+  /approved specification cannot be revised in place/);
+  assert.equal(featureStatus(root, document.slug).reviews.specification.sha256,
+    before.reviews.specification.sha256);
+});
+
+test("delegated reconciliation remains scoped, bound to the answer, and records agent provenance", async () => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner chooses and publishes the availability policy.", reviewer: "Product owner" });
+  let status = featureStatus(root, document.slug);
+  require("../packages/spec-engine/src/lifecycle").reviewSpecification(root, {
+    slug: document.slug, reviewer: "Product owner", confirmSha256: status.reviews.specification.sha256,
+    caseIds: ["UC-001"],
+  });
+  const { createMcpServer } = require("../packages/mcp-server/src/server");
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+  const server = createMcpServer({ projectRoot: root, packageRoot: path.resolve(__dirname, ".."),
+    spawnProcess: () => assert.fail("Delegated reconciliation must not launch a model.") });
+  const client = new Client({ name: "delegated-reconciliation-test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b), client.connect(a)]);
+  const selection = { slug: document.slug, id: "Q-001", case_id: "UC-001", field: "rules",
+    requirement: "The catalog owner publishes the availability policy." };
+  try {
+    const previewResult = await client.callTool({ name: "mcpee_specs_reconcile_preview", arguments: selection });
+    assert.ok(!previewResult.isError, previewResult.content[0].text);
+    const preview = JSON.parse(previewResult.content[0].text);
+    const delegationResult = await client.callTool({ name: "mcpee_specs_reconcile_delegate", arguments: {
+      slug: document.slug, selections: [{ id: "Q-001", case_id: "UC-001" }],
+      reviewer: "Product owner", instruction: "Delegate reconciliation of Q-001 in UC-001 to the agent.",
+    } });
+    assert.ok(!delegationResult.isError, delegationResult.content[0].text);
+    const delegation = JSON.parse(delegationResult.content[0].text);
+    assert.equal(delegation.grants_specification_approval, false);
+    const args = { ...selection, confirm_sha256: preview.confirm_sha256,
+      delegation_id: delegation.id, delegation_sha256: delegation.sha256 };
+    await assert.rejects(() => require("../packages/spec-engine/src/decision-reconciliation")
+      .applyDelegatedReconciliation(root, { slug: selection.slug, id: selection.id,
+        caseId: selection.case_id, field: selection.field, requirement: selection.requirement,
+        delegationId: delegation.id, delegationSha256: delegation.sha256,
+        confirmSha256: preview.confirm_sha256,
+        scopeAdditions: ["The catalog demo may use synthetic local data."] }),
+    /Case-only delegation does not authorize global scope/);
+    for (const invalid of [{ ...args, id: "Q-002" }, { ...args, delegation_sha256: "0".repeat(64) },
+      { ...args, requirement: `${selection.requirement} Changed.` }]) {
+      const rejected = await client.callTool({ name: "mcpee_specs_reconcile_delegated", arguments: invalid });
+      assert.equal(rejected.isError, true);
+    }
+    const directory = workspace(document.slug, root);
+    const decisionPath = path.join(root, directory, "decisions.json");
+    const decisionBytes = fs.readFileSync(decisionPath);
+    const modified = JSON.parse(decisionBytes);
+    modified[0].answer = "A different owner chooses the policy.";
+    fs.writeFileSync(decisionPath, JSON.stringify(modified));
+    const changed = await client.callTool({ name: "mcpee_specs_reconcile_delegated", arguments: args });
+    assert.equal(changed.isError, true);
+    assert.match(changed.content[0].text, /decision changed/i);
+    fs.writeFileSync(decisionPath, decisionBytes);
+    const result = await client.callTool({ name: "mcpee_specs_reconcile_delegated", arguments: args });
+    assert.ok(!result.isError, result.content[0].text);
+    status = featureStatus(root, document.slug);
+    assert.equal(status.unreconciled_decisions, 0);
+    assert.equal(status.specification_approved, false);
+    assert.equal(status.case_reviews[0].reviewed, false);
+    assert.deepEqual(fs.readFileSync(path.join(root, workspace(document.slug, root), "decisions.json")), decisionBytes);
+    const transition = status.transitions.findLast(item => item.reason === "specification-revised");
+    assert.equal(transition.reconciliation_authorization.type, "delegated-agent");
+    assert.equal(transition.reconciliation_authorization.report_sha256, delegation.sha256);
+    const replay = await client.callTool({ name: "mcpee_specs_reconcile_delegated", arguments: args });
+    assert.equal(replay.isError, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("bounded decision reconciliation routes exact evidence and runs without tools", async () => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner chooses and publishes the availability policy.", reviewer: "Product owner" });
+  const directory = workspace(document.slug, root);
+  const casePath = featureStatus(root, document.slug).case_reviews.find(item => item.id === "UC-001").path;
+  const before = fs.readFileSync(path.join(root, directory, "decisions.json"));
+  fs.writeFileSync(path.join(root, ".mcpee", "state", "codegraph.json"), "{invalid");
+  const task = `Reconcile Q-001 in the specification using ${directory}/decisions.json and ${casePath} only. Do not change Q-002, approve or implement.`;
+  const plan = routeTask(root, task);
+  assert.equal(plan.functional_specification.reconciliation.decision_id, "Q-001");
+  assert.equal(plan.functional_specification.reconciliation.case_id, "UC-001");
+  const spanishTask = `Reconcilia únicamente Q-001 con ${casePath}. Muéstrame el cambio; no apruebes la propuesta.`;
+  assert.equal(routeTask(root, spanishTask).functional_specification.reconciliation.case_id, "UC-001");
+  assert.throws(() => routeTask(root, `Reconcilia Q-001 en ${directory}/spec.md; no apruebes la propuesta.`),
+    /Name exactly one existing use-case/);
+  assert.equal(plan.knowledge.length, 4);
+  assert.deepEqual(plan.knowledge_graph, []);
+  assert.deepEqual(plan.approved_specs, []);
+  const contextPackage = require("../packages/execution-engine/src/copilot").prepareReconciliationContext(root, task, plan);
+  assert.deepEqual(contextPackage.files.sort(), [
+    `${directory}/decisions.json`, `${directory}/specification.json`,
+    `${directory}/spec.md`, casePath,
+  ].sort());
+  const rule = "The catalog owner publishes the availability policy.";
+  let prompt;
+  const session = {
+    sessionId: `20000000-0000-4000-8000-${String(++executionSessionCount).padStart(12, "0")}`,
+    async sendAndWait(input) {
+      prompt = input.prompt;
+      return { data: { content: JSON.stringify({
+        replacements: [{ path: "/use_cases/0/rules", value: [...document.use_cases[0].rules, rule] }],
+        targets: [{ use_case_id: "UC-001", requirement: rule }],
+      }) } };
+    },
+    async disconnect() {},
+  };
+  const sync = require("../packages/source-engine/src/sync");
+  const originalSync = sync.syncProject;
+  let projectScans = 0;
+  sync.syncProject = (...args) => { projectScans += 1; return originalSync(...args); };
+  let result;
+  try {
+    result = await runCopilotTask(root, task, plan, {
+      approved: true, contextPackage, approveSpecificationRevision: async revision => {
+        assert.equal(revision.reconciliationPreview.answer,
+          "The catalog owner chooses and publishes the availability policy.");
+        assert.deepEqual(revision.reconciliationPreview.targets,
+          [{ use_case_id: "UC-001", requirement: rule }]);
+        return true;
+      },
+      clientFactory: () => ({
+        async start() {}, async stop() {},
+        async createSession(config) {
+          assert.deepEqual(config.availableTools, []);
+          return session;
+        },
+      }),
+    });
+  } finally {
+    sync.syncProject = originalSync;
+  }
+  assert.equal(projectScans, 0);
+  assert.ok(prompt.includes("Use only the supplied"));
+  assert.match(result.content, /retrieval indexing was not run/);
+  assert.equal(featureStatus(root, document.slug).unreconciled_decisions, 0);
+  assert.deepEqual(fs.readFileSync(path.join(root, workspace(document.slug, root), "decisions.json")), before);
+  assert.equal(result.changedPaths.some(file => file.endsWith("/decisions.json")), false);
+  assert.equal(featureStatus(root, document.slug).specification_approved, false);
+});
+
+test("bounded reconciliation rejects out-of-scope edits and modified context", async () => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner chooses and publishes the availability policy.", reviewer: "Product owner" });
+  const directory = workspace(document.slug, root);
+  const casePath = featureStatus(root, document.slug).case_reviews.find(item => item.id === "UC-001").path;
+  const task = `Reconcile Q-001 in the specification using ${directory}/decisions.json and ${casePath} only.`;
+  const plan = routeTask(root, task);
+  const { prepareReconciliationContext } = require("../packages/execution-engine/src/copilot");
+  const contextPackage = prepareReconciliationContext(root, task, plan);
+  const { reconciliationCandidate } = require("../packages/spec-engine/src/decision-reconciliation");
+  const decision = read(root, `${directory}/decisions.json`)[0];
+  assert.throws(() => reconciliationCandidate(JSON.stringify({
+    replacements: [{ path: "/use_cases/0/rules", value: [] }],
+    targets: [{ use_case_id: "UC-001", requirement: "Public catalog search does not require authentication." }],
+  }), document, decision, "UC-001"), /preserve existing requirements/);
+  assert.throws(() => reconciliationCandidate(JSON.stringify({
+    replacements: [{ path: "/scope", value: ["Unrelated product change."] }],
+    targets: [{ use_case_id: "UC-001", requirement: "Unrelated product change." }],
+  }), document, decision, "UC-001"), /only add requirements/);
+  fs.appendFileSync(path.join(root, casePath), "\nOwner edit\n");
+  let clientStarted = false;
+  await assert.rejects(runCopilotTask(root, task, plan, {
+    approved: true, contextPackage,
+    clientFactory: () => { clientStarted = true; throw new Error("Unexpected client"); },
+  }), /unreviewed edits/);
+  assert.equal(clientStarted, false);
+  assert.equal(read(root, `${directory}/decisions.json`)[0].answer,
+    "The catalog owner chooses and publishes the availability policy.");
+});
+
+test("bounded reconciliation reports an invalid mapping in an edited specification before starting a session", () => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner chooses and publishes the availability policy.", reviewer: "Product owner" });
+  const directory = workspace(document.slug, root);
+  const specificationPath = path.join(root, directory, "specification.json");
+  const edited = JSON.parse(fs.readFileSync(specificationPath, "utf8"));
+  edited.decision_reconciliation = [{ id: "Q-001", targets: [{
+    use_case_id: "UC-001", requirement: "A previously mapped requirement was removed.",
+  }] }];
+  fs.writeFileSync(specificationPath, JSON.stringify(edited));
+  assert.throws(() => routeTask(root,
+    `Reconcile Q-001 in the specification using ${directory}/decisions.json and catalog-search.md only.`),
+  /unreviewed edits.*Q-001 must quote an exact requirement/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(specificationPath, "utf8")), edited);
+});
+
 test("phase revisions request confirmation, preserve history and invalidate dependent tasks", async () => {
   const { root, sources, document } = fixture();
   publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+
+  test("clarify-phase reports a blocked plan draft and refuses to generate tasks", async () => {
+    const { root, sources, document } = fixture();
+    publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+    const plan = technicalPlan(root);
+    plan.open_questions = ["Which catalog availability policy should this plan implement?"];
+    const task = "Create plan for public-catalog";
+    const route = routeTask(root, task);
+    assert.equal(route.specification_workspace.requested_stage, "plan");
+    const result = await execute(root, task, route, [plan]);
+    assert.match(result.content, /only a blocked plan draft was saved/i);
+    assert.match(result.content, /not approved or ready to implement/i);
+    assert.match(result.content, /No tasks were generated and implementation did not start/i);
+    assert.match(result.content, /Which catalog availability policy/);
+    assert.equal(result.phase.status.next, "clarify-phase");
+    assert.equal(result.phase.status.reviews.plan.approved, false);
+    const directory = workspace(document.slug, root);
+    assert.equal(fs.existsSync(path.join(root, directory, "plan.json")), true);
+    assert.equal(fs.existsSync(path.join(root, directory, "tasks.json")), false);
+    assert.throws(() => validatePhase(root, document.slug, "tasks", JSON.stringify(tasks(root))),
+      /the plan is blocked by clarification.*No task draft was generated/i);
+    assert.equal(fs.existsSync(path.join(root, directory, "tasks.json")), false);
+  });
   const original = technicalPlan(root);
   original.open_questions = ["Which catalog availability policy should the implementation enforce?"];
   publishPhase(root, document.slug, "plan", JSON.stringify(original));
@@ -393,7 +925,7 @@ test("phase authoring uses current manifest paths after specification approval r
   assert.doesNotMatch(prompts[0], new RegExp(`docs/specifications/reviewed/${document.slug}/`));
 });
 
-test("phase routes include only approved contracts for the selected feature", () => {
+test("phase routes do not treat approved but unverified proposals as current contracts", () => {
   const { root, sources, document } = fixture();
   for (const [slug, title] of [
     [document.slug, document.title],
@@ -416,11 +948,30 @@ test("phase routes include only approved contracts for the selected feature", ()
 
   const selected = routeTask(root, "Create plan for public-catalog");
   assert.equal(selected.specification_workspace.requires_feature_selection, false);
-  assert.deepEqual(selected.approved_specs.map(spec => spec.slug), ["public-catalog"]);
+  assert.deepEqual(selected.approved_specs, []);
+  assert.equal(selected.specification_workspace.features[0].specification_approved, true);
 
   const unselected = routeTask(root, "Create plan for the approved specifications");
   assert.equal(unselected.specification_workspace.requires_feature_selection, true);
   assert.deepEqual(unselected.approved_specs, []);
+
+  const startup = routeTask(root, "Start the application and report any startup errors.");
+  assert.notEqual(startup.workflow.id, "resolve-bug");
+  assert.deepEqual(startup.approved_specs, []);
+  assert.equal(startup.specification_workspace.requires_feature_selection, false);
+  assert.equal(startup.knowledge.some(source => source.source_path.startsWith("docs/specifications/approved/")), false);
+  assert.equal(startup.knowledge_graph.some(source => source.source_path.startsWith("docs/specifications/approved/")), false);
+  assert.deepEqual(startup.context_excluded_source_prefixes.sort(), [
+    ...[document.slug, "secondary-catalog"].flatMap(slug =>
+      featureStatus(root, slug).case_reviews.map(item => item.path)),
+    "docs/specifications/approved/public-catalog/",
+    "docs/specifications/approved/secondary-catalog/",
+  ].sort());
+  const named = routeTask(root, "Start the application for public-catalog and report errors.");
+  assert.deepEqual(named.approved_specs, []);
+  const fix = routeTask(root, "Start the application and fix the error.");
+  assert.equal(fix.workflow.id, "resolve-bug");
+  assert.equal(fix.approved_specs.length, 0);
 });
 
 test("onboarding reconciles exact citation coordinates without another model call and preserves the original response", async () => {
@@ -541,7 +1092,7 @@ test("resumed structured authoring receives the recorded failure first and fresh
   const task = "Draft greenfield functional specifications";
   const invalid = structuredClone(document);
   invalid.coverage[0].status = "complete";
-  await assert.rejects(execute(root, task, plan, [invalid, invalid, invalid]), /3 bounded attempts/);
+  await assert.rejects(execute(root, task, plan, [invalid, invalid, invalid]), /3 bounded attempt\(s\)/);
   const sessionDirectory = path.join(root, ".mcpee/state/resumable-sessions");
   const sessionId = fs.readdirSync(sessionDirectory).find(file => file.endsWith(".json")).slice(0, -5);
   const prompts = [];
@@ -550,9 +1101,34 @@ test("resumed structured authoring receives the recorded failure first and fresh
   assert.equal(prompts.length, 2);
   assert.match(prompts[0], /Continue the interrupted MCPEE task/);
   assert.match(prompts[0], /Last persisted failure:/);
-  assert.match(prompts[0], /3 bounded attempts/);
+  assert.match(prompts[0], /3 bounded attempt\(s\)/);
   assert.match(prompts[1], /^Repair the previous specification JSON/);
   assert.match(prompts[1], /Exact validator diagnostic:/);
+});
+
+test("structured resumes reject task, route, model and selected-source identity drift", async () => {
+  const { root, document, plan } = fixture();
+  const task = "Draft greenfield functional specifications";
+  const invalid = structuredClone(document);
+  invalid.coverage[0].status = "complete";
+  await assert.rejects(execute(root, task, plan, [invalid, invalid, invalid]), /3 bounded attempt\(s\)/);
+  const sessionDirectory = path.join(root, ".mcpee/state/resumable-sessions");
+  const sessionId = fs.readdirSync(sessionDirectory).find(file => file.endsWith(".json")).slice(0, -5);
+  const additionalContext = "additional-context.md";
+  fs.writeFileSync(path.join(root, additionalContext), "# Additional context\n\nA current source for the changed selection.\n");
+  const changes = [
+    { task: `${task} with a different scope` },
+    { plan: { ...structuredClone(plan), workflow: { ...plan.workflow, id: "different-workflow" } } },
+    { options: { model: "different-model" } },
+    { plan: { ...structuredClone(plan), knowledge: [...plan.knowledge, { source_path: additionalContext }] } },
+  ];
+
+  for (const change of changes) {
+    await assert.rejects(execute(root, change.task || task, change.plan || plan, [], [], {
+      ...change.options, resumeSessionId: sessionId,
+    }), /Resume task, route, model or selected context differs/);
+    assert.equal(read(root, `.mcpee/state/resumable-sessions/${sessionId}.json`).status, "interrupted");
+  }
 });
 
 test("source drift saves the candidate and stops before spending another repair attempt", async () => {
@@ -757,6 +1333,10 @@ test("actual subsections are valid coverage and all unknown or omitted sections 
 test("canonical phase intent overrides incidental specification or ingestion keywords", () => {
   const { root, sources, document } = fixture();
   publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  const specificationRoute = routeTask(root,
+    "Crear únicamente la especificación de la funcionalidad canónica public-catalog como requisito previo para la integración. No implementar ni aprobar.");
+  assert.equal(specificationRoute.specification_workspace.requested_stage, "specification");
+  assert.ok(specificationRoute.functional_specification);
   const scopedPlanRequest = routeTask(root,
     "En el proyecto actual, genera SOLO el plan técnico de `public-catalog` usando la especificación Greenfield aprobada y sus casos de uso canónicos. Mantén las decisiones aplazadas a la próxima fase y no las resuelvas ni reabras. La entrega solicitada es únicamente el plan técnico: no generes tasks.md ni tareas en ningún tracker, no implementes ni modifiques código.");
   assert.equal(scopedPlanRequest.specification_workspace.requested_stage, "plan");
@@ -782,6 +1362,63 @@ test("canonical phase intent overrides incidental specification or ingestion key
     assert.equal(review.specification_workspace.requested_stage, "review", task);
     assert.equal(review.functional_specification, undefined, task);
     assert.notEqual(review.workflow.id, "deliver-feature", task);
+  }
+});
+
+test("a requested plan draft does not regenerate the specification or bypass explicit review", async () => {
+  const { root, sources, document } = fixture();
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  const candidate = technicalPlan(root);
+  const task = "Para la especificación ya aprobada `public-catalog`, prepara/genera únicamente el borrador del plan y devuélveme su contenido para revisión del propietario. No apruebes el plan, no generes tareas ni código, y no implementes. No modifiques la especificación aprobada.";
+  const before = currentDigest(root, document.slug, "specification");
+  const route = routeTask(root, task);
+  assert.equal(route.specification_workspace.requested_stage, "plan");
+  assert.equal(route.functional_specification, undefined);
+  const result = await execute(root, task, route, [candidate]);
+  assert.equal(result.phase.stage, "plan");
+  assert.equal(result.phase.status.next, "review-plan");
+  assert.equal(result.phase.status.reviews.plan.approved, false);
+  assert.equal(currentDigest(root, document.slug, "specification"), before);
+  assert.equal(featureStatus(root, document.slug).reviews.tasks.present, false);
+  advanceValidatedStages(root, document.slug, { through: "plan" });
+  assert.equal(featureStatus(root, document.slug).reviews.plan.approved, false);
+  const tasksRoute = routeTask(root, "Create tasks for public-catalog");
+  assert.equal(featureStatus(root, document.slug).reviews.plan.approved, false);
+  await assert.rejects(execute(root, "Create tasks for public-catalog", tasksRoute, []),
+    /needs current validation or owner approval of plan/);
+  const approved = approveStage(root, { slug: document.slug, stage: "plan", reviewer: "Product owner",
+    confirmSha256: currentDigest(root, document.slug, "plan") });
+  assert.equal(approved.reviews.plan.approved, true);
+});
+
+test("a request not to approve it keeps the plan pending human review", async () => {
+  const { root, sources, document } = fixture();
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  const candidate = technicalPlan(root);
+  const task = "Genera el borrador del plan para `public-catalog` y muéstramelo. No lo apruebes ni generes tareas o código.";
+  const route = routeTask(root, task);
+  assert.equal(route.specification_workspace.requested_stage, "plan");
+  assert.equal(route.functional_specification, undefined);
+  const result = await execute(root, task, route, [candidate]);
+  assert.equal(result.phase.status.next, "review-plan");
+  assert.equal(result.phase.status.reviews.plan.approved, false);
+  assert.equal(result.phase.status.reviews.tasks.present, false);
+  advanceValidatedStages(root, document.slug, { through: "plan" });
+  assert.equal(featureStatus(root, document.slug).reviews.plan.approved, false);
+});
+
+test("an unscoped feature request routes to source-bound specification authoring before planning or implementation", () => {
+  const { root } = fixture();
+  for (const task of [
+    "Implement a new feature for the public catalog.",
+    "Create a technical plan for a new feature in the public catalog.",
+    "Create tasks for a new feature in the public catalog.",
+  ]) {
+    const plan = routeTask(root, task);
+    assert.equal(plan.workflow.id, "refine-backlog", task);
+    assert.equal(plan.specification_workspace.requested_stage, "specification", task);
+    assert.equal(plan.functional_specification.status,
+      "authoring-required; static discovery is not the deliverable", task);
   }
 });
 
@@ -1264,7 +1901,7 @@ for (const state of ["proposed", "reviewed", "stale-approval"]) test(`out-of-sco
   assert.equal(approved.reviewed_source_drift[0].review, review.path);
   assert.deepEqual(fs.readFileSync(path.join(root, review.path)), reviewBytes);
   if (state === "proposed") {
-    const transition = approved.transitions.at(-1);
+    const transition = approved.transitions.findLast(item => item.reason === "explicit-specification-approval");
     const reportPath = path.join(root, transition.report);
     const original = fs.readFileSync(reportPath);
     const altered = JSON.parse(original);
@@ -1272,6 +1909,18 @@ for (const state of ["proposed", "reviewed", "stale-approval"]) test(`out-of-sco
     fs.writeFileSync(reportPath, JSON.stringify(altered));
     assert.deepEqual(featureStatus(root, document.slug).drift, [auxiliary]);
     fs.writeFileSync(reportPath, original);
+    assert.deepEqual(featureStatus(root, document.slug).drift, []);
+    const caseTransition = require("../packages/spec-engine/src/lifecycle").readFeature(root, document.slug)
+      .lifecycle.transitions.findLast(item => item.reason === "canonical-case-move");
+    const caseReportPath = path.join(root, caseTransition.report);
+    const originalCaseReport = fs.readFileSync(caseReportPath);
+    for (const field of ["sha256", "previous_sha256"]) {
+      const alteredCaseReport = JSON.parse(originalCaseReport);
+      alteredCaseReport.specification_artifacts.find(file => file.to.endsWith("/decisions.json"))[field] = "0".repeat(64);
+      fs.writeFileSync(caseReportPath, JSON.stringify(alteredCaseReport));
+      assert.deepEqual(featureStatus(root, document.slug).drift, [auxiliary]);
+    }
+    fs.writeFileSync(caseReportPath, originalCaseReport);
     assert.deepEqual(featureStatus(root, document.slug).drift, []);
   }
   assert.deepEqual(resolveDecision(root, state === "stale-approval"
@@ -1571,8 +2220,9 @@ test("manual review evidence completes mixed verification and becomes stale on c
   assert.equal(await synchronizeAfterCopilotChanges(root, [], "deliver-feature", options), 0);
   assert.equal(featureStatus(root, document.slug).implementation_verified, true);
   assert.equal(featureStatus(root, document.slug).implementation.manual_reviews[0].reviewer, "Owner");
+  const currentPreview = previewManualReview(root, document.slug, "CHECK-002");
   recordManualReview(root, { slug: document.slug, id: "CHECK-002", reviewer: "Owner", outcome: "failed",
-    findings: "A subsequent review found an accessibility issue.", confirmSha256: preview.review_sha256 });
+    findings: "A subsequent review found an accessibility issue.", confirmSha256: currentPreview.review_sha256 });
   assert.equal(featureStatus(root, document.slug).implementation_verified, false);
   assert.deepEqual(prepareImplementationValidation(root, document.slug, { allowPending: true })
     .pending_checks.map(check => check.id), ["CHECK-002"]);
@@ -1743,6 +2393,16 @@ test("canonical local implementation checks complete without a routed ingestion 
   fs.writeFileSync(path.join(root, "tests/catalog.test.js"),
     "require('node:test')('anonymous search', () => require('node:assert/strict').deepEqual(require('../src/catalog').search(), ['Matching book']));\n");
   const canonical = prepareImplementationValidation(root, document.slug);
+  const ready = featureStatus(root, document.slug);
+  assert.equal(ready.specification_approved, true);
+  assert.equal(ready.implementation_verified, false);
+  assert.equal(ready.authoritative, false);
+  assert.equal(require("../packages/spec-engine/src/brownfield").listBrownfieldSpecs(root)
+    .find(item => item.slug === document.slug).status, "ready-for-implementation");
+  const readyRoute = routeTask(root, "Implement public-catalog");
+  assert.ok(readyRoute.specification_workspace.features.some(item =>
+    item.id === document.slug && item.specification_approved && !item.authoritative));
+  assert.ok(!readyRoute.approved_specs.some(item => item.slug === document.slug));
   const runChecks = async (project, file, options) => {
     // Node suppresses nested --test execution when this runner marker is inherited.
     const testContext = process.env.NODE_TEST_CONTEXT;
@@ -1778,7 +2438,19 @@ test("canonical local implementation checks complete without a routed ingestion 
   assert.equal(validation.status, "passed");
   assert.equal(featureStatus(root, document.slug).implementation_verified, true);
   assert.equal(featureStatus(root, document.slug).document_state, "approved");
-  assert.equal(featureStatus(root, document.slug).authority_basis, "explicit-approval");
+  assert.equal(featureStatus(root, document.slug).authority_basis, "approved-and-verified-implementation");
+  const established = require("../packages/spec-engine/src/brownfield").listBrownfieldSpecs(root)
+    .find(item => item.slug === document.slug);
+  assert.equal(established.status, "approved");
+  const verifiedPlan = { approved_specs: [established] };
+  for (const base of [null, { kind: "grounded", content: "Existing evidence", files: [], retrieval: "lexical" }]) {
+    const context = prepareApprovedSpecContext(root, verifiedPlan, base);
+    assert.match(context.content, /Find books matching a title/);
+    assert.ok(context.files.includes(established.path));
+    if (base) assert.match(context.content, /Existing evidence/);
+  }
+  assert.throws(() => prepareApprovedSpecContext(root, verifiedPlan, { content: "x".repeat(512 * 1024) }),
+    /exceeds 524288 bytes/);
   assert.equal(fs.existsSync(path.join(root, "docs/specifications/reviewed/public-catalog")), false);
   assert.equal(featureStatus(root, document.slug).next, "review-product-acceptance");
   assert.equal(featureStatus(root, document.slug).implementation.product_acceptance, "not-verified");
@@ -1793,6 +2465,7 @@ test("canonical local implementation checks complete without a routed ingestion 
   report.checks[0].args = ["--version"];
   fs.writeFileSync(path.join(root, validation.report), JSON.stringify(report));
   assert.equal(featureStatus(root, document.slug).implementation_verified, false);
+  assert.equal(featureStatus(root, document.slug).authoritative, false);
   assert.throws(() => recordImplementationVerification(root, document.slug,
     prepareImplementationValidation(root, document.slug), validation.report), /exact canonical check/);
   fs.writeFileSync(path.join(root, validation.report), originalReport);
@@ -1817,6 +2490,23 @@ test("canonical local implementation checks complete without a routed ingestion 
   assert.equal(featureStatus(root, document.slug).implementation_verified, false);
   assert.equal(featureStatus(root, document.slug).authoritative, true);
   assert.equal(featureStatus(root, document.slug).implementation.status, "stale");
+});
+
+test("legacy approval without implementation verification is not routed as a current specification", () => {
+  const { root } = fixture();
+  const relative = "docs/specifications/approved/legacy-catalog";
+  fs.mkdirSync(path.join(root, relative), { recursive: true });
+  const content = "# Approved brownfield specification: legacy-catalog\n\nHistorical approval.\n";
+  fs.writeFileSync(path.join(root, relative, "spec.md"), content);
+  fs.writeFileSync(path.join(root, relative, "evidence.json"), JSON.stringify({
+    generated_by: "mcpee", status: "approved", slug: "legacy-catalog", sources: [],
+    approval: { reviewer: "Owner", proposal_sha256: "a".repeat(64) },
+  }));
+  const entry = require("../packages/spec-engine/src/brownfield").listBrownfieldSpecs(root)
+    .find(item => item.slug === "legacy-catalog");
+  assert.equal(entry.status, "approved-unverified");
+  assert.throws(() => prepareApprovedSpecContext(root, { approved_specs: [entry] }), /no implementation verification/);
+  assert.ok(!routeTask(root, "Review legacy catalog").approved_specs.some(item => item.slug === entry.slug));
 });
 
 test("one explicit lifecycle request advances both source modes through validated tasks without repeating phases", async () => {
@@ -1849,8 +2539,8 @@ test("greenfield and brownfield share bundle transitions, explicit approval gate
     publishPhase(root, document.slug, "plan", JSON.stringify(technicalPlan(root, { approveRequirements: false })));
     const reviewed = featureStatus(root, document.slug);
     assert.equal(reviewed.specification_approved, false);
-    assert.equal(reviewed.document_state, "reviewed");
-    assert.deepEqual(reviewed.transitions.map(item => item.to), ["proposed", "reviewed"]);
+    assert.equal(reviewed.document_state, "proposed");
+    assert.deepEqual(reviewed.transitions.map(item => item.to), ["proposed"]);
     assert.equal(reviewed.reviews.plan.approved, true);
     assert.equal(reviewed.reviews.tasks.present, false);
     for (const task of ["Create tasks for public-catalog", "Implement public-catalog"]) {
@@ -1870,7 +2560,7 @@ test("greenfield and brownfield share bundle transitions, explicit approval gate
       confirmSha256: currentDigest(root, document.slug, "specification") });
     const approved = featureStatus(root, document.slug);
     assert.equal(approved.next, "author-tasks");
-    assert.deepEqual(approved.transitions.map(item => item.to), ["proposed", "reviewed", "approved"]);
+    assert.deepEqual(approved.transitions.map(item => item.to), ["proposed", "approved"]);
     assert.equal(approved.reviews.plan.approved, true);
     assert.equal(approved.reviews.tasks.approved, false);
     publishPhase(root, document.slug, "tasks", JSON.stringify(tasks(root)));
@@ -1920,6 +2610,389 @@ test("lifecycle reconciliation requires matching terminal run and exited child, 
   assert.equal(reconciled.phases[0].status, "interrupted");
   assert.equal(fs.readFileSync(path.join(root, reconciled.reconciliation.previous_report), "utf8"), original);
   assert.throws(() => reconcileInterruptedLifecycle(root, id, runId), /do not match/);
+});
+
+test("successor preserves the approved predecessor and can resume an interrupted publication", async () => {
+  const { root, sources, document } = fixture();
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  publishPhase(root, document.slug, "plan", JSON.stringify(technicalPlan(root)));
+  publishPhase(root, document.slug, "tasks", JSON.stringify(tasks(root)));
+  const before = featureStatus(root, document.slug);
+  const task = "Create tasks for public-catalog";
+  const route = routeTask(root, task);
+  const api = require("../packages/spec-engine/src/successor");
+  const functional = require("../packages/spec-engine/src/functional");
+  const input = { slug: document.slug, successor: "public-catalog-local-demo",
+    question: "Can the catalog demo use local synthetic data?",
+    answer: "The owner permits synthetic data for this local demo only.",
+    reviewer: "Product owner", confirmSha256: before.reviews.specification.sha256 };
+  assert.throws(() => api.createSuccessor(root, { ...input, confirmSha256: "0".repeat(64) }), /approval/);
+  const runs = path.join(root, ".mcpee", "state", "runs");
+  fs.mkdirSync(runs, { recursive: true });
+  const admission = path.join(runs, "admission.lock");
+  fs.writeFileSync(admission, "another operation");
+  try {
+    assert.throws(() => api.createSuccessor(root, input), /admission is busy/);
+  } finally {
+    fs.unlinkSync(admission);
+  }
+  const active = path.join(runs, "active.json");
+  fs.writeFileSync(active, JSON.stringify({ status: "running", run_id: "active", owner_pid: process.pid }));
+  try {
+    assert.throws(() => api.createSuccessor(root, input), /active run/);
+  } finally {
+    fs.unlinkSync(active);
+  }
+  assert.equal(featureStatus(root, document.slug).pending_successor, undefined);
+  const prepare = functional.prepareRecordedFunctionalSources;
+  try {
+    functional.prepareRecordedFunctionalSources = () => { throw new Error("Injected publication failure"); };
+    assert.throws(() => api.createSuccessor(root, input), /pending decision were preserved.*Injected publication failure/);
+  } finally {
+    functional.prepareRecordedFunctionalSources = prepare;
+  }
+  const blocked = featureStatus(root, document.slug);
+  assert.equal(blocked.specification_approved, true);
+  assert.equal(blocked.reviews.specification.sha256, before.reviews.specification.sha256);
+  assert.equal(blocked.next, "resume-successor-creation");
+  assert.equal(blocked.pending_successor.publication, "not-created");
+  assert.equal(blocked.pending_successor.decision.answer, input.answer);
+  assert.deepEqual(blocked.case_reviews.map(item => item.proposal_id), before.case_reviews.map(item => item.proposal_id));
+  const run = await runSpecificationLifecycle(root, { slug: document.slug, through: "tasks",
+    task: "Build the catalog", execute: () => assert.fail("Pending successor must block execution.") });
+  assert.equal(run.status, "blocked");
+  await assert.rejects(runCopilotTask(root, task, route, { approved: true,
+    clientFactory: () => assert.fail("Pending successor must block the SDK session.") }), /resume-successor-creation/);
+  assert.throws(() => require("../packages/spec-engine/src/atomic-publication").publishProposals(root, {
+    proposals: [{ id: before.case_reviews[0].proposal_id, sha256: before.case_reviews[0].sha256 }],
+    reviewer: "Product owner", reason: "Prepare the selected approved case.",
+  }), /pending successor/);
+  const created = api.createSuccessor(root, input);
+  assert.equal(created.decision.id, "Q-001");
+  assert.equal(created.successor.document_state, "proposed");
+  assert.equal(created.successor.specification_approved, false);
+  assert.equal(created.successor.next, "reconcile-decisions");
+  assert.equal(created.successor.unreconciled_decisions, 1);
+  assert.deepEqual(created.successor.successor_of,
+    { feature: document.slug, specification_sha256: input.confirmSha256 });
+  require("../packages/spec-engine/src/lifecycle").refreshWorkspaceIndex(root);
+  const navigation = fs.readFileSync(path.join(root, "docs/specifications/README.md"), "utf8");
+  assert.match(navigation, /successor \/ sucesora: `public-catalog-local-demo`/);
+  assert.match(navigation, /successor of \/ sucesora de: `public-catalog`/);
+  assert.match(navigation, /Feature \/ Funcionalidad/);
+  assert.match(navigation, /Cases with the same capability can belong to different features/);
+  assert.match(navigation, /\| public-catalog \|/);
+  assert.match(navigation, /\| public-catalog-local-demo \|/);
+  const related = navigation.indexOf("<summary>Previous related specifications");
+  assert.ok(navigation.indexOf("### [public-catalog-local-demo]") < related);
+  assert.ok(navigation.indexOf("### [public-catalog]") > related);
+  const oldCases = navigation.indexOf("<summary>Cases from previous related specifications");
+  assert.ok(navigation.indexOf("| public-catalog-local-demo |") < oldCases);
+  assert.ok(navigation.indexOf("| public-catalog |") > oldCases);
+  assert.equal(api.createSuccessor(root, input).successor.id, input.successor);
+  assert.throws(() => api.createSuccessor(root, { ...input, answer: "A different answer must not overwrite the original." }),
+    /different successor decision/);
+  const command = require("node:child_process").spawnSync(process.execPath, [
+    path.resolve(__dirname, "../packages/cli/bin/mcpee.js"), "specs", "create-successor",
+    "--slug", input.slug, "--successor", input.successor, "--question", input.question,
+    "--answer", input.answer, "--reviewer", input.reviewer, "--confirm-sha256", input.confirmSha256,
+  ], { cwd: root, encoding: "utf8" });
+  assert.equal(command.status, 0, command.stderr);
+  assert.equal(JSON.parse(command.stdout).successor.id, input.successor);
+  const { createMcpServer } = require("../packages/mcp-server/src/server");
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+  const server = createMcpServer({ projectRoot: root, packageRoot: path.resolve(__dirname, "..") });
+  const client = new Client({ name: "successor-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const result = await client.callTool({ name: "mcpee_specs_create_successor", arguments: {
+      slug: input.slug, successor: input.successor, question: input.question, answer: input.answer,
+      reviewer: input.reviewer, confirm_sha256: input.confirmSha256,
+    } });
+    assert.ok(!result.isError, result.content[0].text);
+    assert.equal(JSON.parse(result.content[0].text).successor.id, input.successor);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+  const source = featureStatus(root, document.slug);
+  assert.equal(source.specification_approved, true);
+  assert.equal(source.reviews.specification.sha256, before.reviews.specification.sha256);
+});
+
+test("reconciled product decisions permit explicitly confirmed, source-bound coverage corrections", async () => {
+  const { root, sources, document, file } = fixture({ question: true });
+  document.coverage.push({ path: file, line: 1, status: "out-of-scope", use_cases: [],
+    reason: "This heading was incorrectly excluded from the demonstration." });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner publishes the availability policy.", reviewer: "Product owner" });
+  const decisions = require("../packages/spec-engine/src/decision-reconciliation");
+  const selection = { slug: document.slug, id: "Q-001", caseId: "UC-001", field: "rules",
+    requirement: "The catalog owner publishes the availability policy." };
+  const first = decisions.previewExplicitReconciliation(root, selection);
+  await decisions.confirmExplicitReconciliation(root, { ...selection, confirmSha256: first.confirm_sha256 });
+  const api = require("../packages/spec-engine/src/coverage-revision");
+  const correction = { slug: document.slug, decisionId: "Q-001",
+    sections: [{ path: file, line: 1, status: "covered", use_cases: ["UC-001"],
+      reason: "The catalog title identifies the demonstration covered by this use case." }],
+    evidence: [{ case_id: "UC-001", path: file, line: 1, quote: "# Public catalog" }] };
+  const before = featureStatus(root, document.slug);
+  const register = fs.readFileSync(path.join(root, workspace(document.slug, root), "decisions.json"));
+  const preview = api.previewCoverageRevision(root, correction);
+  assert.equal(preview.sections[0].before.status, "out-of-scope");
+  assert.equal(preview.sections[0].after.status, "covered");
+  assert.equal(featureStatus(root, document.slug).reviews.specification.sha256, before.reviews.specification.sha256);
+  const changesFile = path.join(root, "coverage-change.json");
+  fs.writeFileSync(changesFile, JSON.stringify({ sections: correction.sections, evidence: correction.evidence }));
+  const cli = require("node:child_process").spawnSync(process.execPath, [
+    path.resolve(__dirname, "../packages/cli/bin/mcpee.js"), "specs", "coverage-preview",
+    "--slug", correction.slug, "--id", correction.decisionId, "--changes-file", changesFile,
+  ], { cwd: root, encoding: "utf8" });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).confirm_sha256, preview.confirm_sha256);
+  await assert.rejects(api.confirmCoverageRevision(root, { ...correction, confirmSha256: "0".repeat(64) }), /new preview/);
+  assert.throws(() => api.previewCoverageRevision(root, { ...correction, evidence: [] }), /Unsupported covered section/);
+  assert.throws(() => api.previewCoverageRevision(root, { ...correction, decisionId: "Q-002" }), /reconciled product decision/);
+  const { createMcpServer } = require("../packages/mcp-server/src/server");
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+  const server = createMcpServer({ projectRoot: root, packageRoot: path.resolve(__dirname, "..") });
+  const client = new Client({ name: "coverage-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const result = await client.callTool({ name: "mcpee_specs_coverage_preview", arguments: {
+      slug: correction.slug, decision_id: correction.decisionId,
+      sections: correction.sections, evidence: correction.evidence,
+    } });
+    assert.ok(!result.isError, result.content[0].text);
+    assert.equal(JSON.parse(result.content[0].text).confirm_sha256, preview.confirm_sha256);
+    const confirmed = await client.callTool({ name: "mcpee_specs_coverage_confirm", arguments: {
+      slug: correction.slug, decision_id: correction.decisionId, sections: correction.sections,
+      evidence: correction.evidence, confirm_sha256: preview.confirm_sha256,
+    } });
+    assert.ok(!confirmed.isError, confirmed.content[0].text);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+  const after = featureStatus(root, document.slug);
+  assert.equal(after.unreconciled_decisions, 0);
+  assert.equal(after.specification_approved, false);
+  assert.deepEqual(fs.readFileSync(path.join(root, workspace(document.slug, root), "decisions.json")), register);
+  const revised = read(root, `${workspace(document.slug, root)}/specification.json`);
+  assert.deepEqual(revised.coverage.find(item => item.line === 1), correction.sections[0]);
+  assert.ok(revised.use_cases[0].evidence.some(item => item.line === 1 && item.quote === "# Public catalog"));
+  await assert.rejects(api.confirmCoverageRevision(root, { ...correction, confirmSha256: preview.confirm_sha256 }), /change them|already|new preview/);
+});
+
+test("decision reconciliation resolves a named feature and case without requiring a filesystem path", () => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner publishes the availability policy.", reviewer: "Product owner" });
+  const api = require("../packages/spec-engine/src/decision-reconciliation");
+  const task = "Reconcilia Q-001 en public-catalog para el caso UC-001.";
+  const request = api.reconciliationRequest(task, root);
+  assert.deepEqual(request, { feature: document.slug, decision_id: "Q-001" });
+  assert.equal(api.prepareReconciliation(root, task, request).case_id, "UC-001");
+  assert.throws(() => api.reconciliationRequest("Reconcilia Q-001 y Q-002 en public-catalog.", root),
+    /exactly one decision ID/);
+  assert.throws(() => api.reconciliationRequest("Reconcilia Q-001.", root), /exactly one decision ID/);
+});
+
+test("successor carries reconciled decisions and allows a separately confirmed scope revision", async t => {
+  const { root, sources, document } = fixture({ question: true });
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  resolveDecision(root, { slug: document.slug, id: "Q-001",
+    answer: "The catalog owner publishes the availability policy.", reviewer: "Product owner" });
+  const reconciliation = require("../packages/spec-engine/src/decision-reconciliation");
+  const first = { slug: document.slug, id: "Q-001", caseId: "UC-001", field: "rules",
+    requirement: "The catalog owner publishes the availability policy." };
+  const preview = reconciliation.previewExplicitReconciliation(root, first);
+  await reconciliation.confirmExplicitReconciliation(root, { ...first, confirmSha256: preview.confirm_sha256 });
+  const approved = approveStage(root, { slug: document.slug, reviewer: "Product owner",
+    confirmSha256: featureStatus(root, document.slug).reviews.specification.sha256 });
+  assert.deepEqual({ approved: approved.specification_approved, pending: approved.pending_decisions,
+    unresolved: approved.unreconciled_decisions, deferred: approved.deferred_decisions,
+    sections: approved.deferred_sections, drift: approved.drift },
+  { approved: true, pending: 0, unresolved: 0, deferred: 0, sections: 0, drift: [] });
+  const currentApproval = featureStatus(root, document.slug);
+  assert.equal(currentApproval.specification_approved, true);
+  const successor = require("../packages/spec-engine/src/successor").createSuccessor(root, {
+    slug: document.slug, successor: "public-catalog-local-demo",
+    question: "Can the catalog demo use local synthetic data?",
+    answer: "The owner permits synthetic data for this local demo only.",
+    reviewer: "Product owner", confirmSha256: currentApproval.reviews.specification.sha256,
+  });
+  assert.equal(successor.decision.id, "Q-002");
+  const originalDirectory = workspace(document.slug, root);
+  const originalLifecycle = fs.readFileSync(path.join(root, originalDirectory, "lifecycle.json"));
+  assert.throws(() => require("../packages/spec-engine/src/relocation").relocateFeature(root, document.slug, "reviewed"),
+    /successor is pending.*lineage/);
+  assert.deepEqual(fs.readFileSync(path.join(root, originalDirectory, "lifecycle.json")), originalLifecycle);
+  assert.equal(featureStatus(root, document.slug).reviews.specification.sha256, currentApproval.reviews.specification.sha256);
+  assert.equal(featureStatus(root, successor.successor.id).successor_of.specification_sha256,
+    currentApproval.reviews.specification.sha256);
+  assert.throws(() => require("../packages/spec-engine/src/lifecycle").reviseDecision(root, {
+    slug: document.slug, id: "Q-001", answer: "The director defines a different policy.",
+    reviewer: "Product owner", confirmSha256: currentApproval.reviews.specification.sha256,
+  }), /preserve the predecessor decision register/);
+  const selection = { slug: successor.successor.id, id: "Q-002", caseId: "UC-001", field: "rules",
+    requirement: "The catalog demo uses synthetic local data.",
+    scopeAdditions: ["The catalog demo may use synthetic local data."] };
+  const next = reconciliation.previewExplicitReconciliation(root, selection);
+  await reconciliation.confirmExplicitReconciliation(root, { ...selection, confirmSha256: next.confirm_sha256 });
+  const status = featureStatus(root, successor.successor.id);
+  assert.equal(status.unreconciled_decisions, 0);
+  assert.equal(status.specification_approved, false);
+  assert.equal(status.document_state, "proposed");
+  assert.equal(featureStatus(root, document.slug).reviews.specification.sha256, currentApproval.reviews.specification.sha256);
+  assert.equal(featureStatus(root, document.slug).specification_approved, true);
+  const lifecycle = require("../packages/spec-engine/src/lifecycle");
+  lifecycle.reviewSpecification(root, { slug: status.id, reviewer: "Product owner",
+    confirmSha256: status.reviews.specification.sha256 });
+  const reviewed = featureStatus(root, status.id);
+  const approval = approveSpecifications(root, {
+    specifications: [{ slug: status.id, sha256: reviewed.reviews.specification.sha256 }],
+    reviewer: "Product owner", reason: "Approve the reviewed successor.",
+  });
+  assert.equal(approval.status, "completed");
+  assert.equal(featureStatus(root, status.id).specification_approved, true);
+  assert.equal(featureStatus(root, document.slug).reviews.specification.sha256, currentApproval.reviews.specification.sha256);
+
+  const archive = require("../packages/spec-engine/src/archive");
+  const sessions = require("../packages/execution-engine/src/recoverable-sessions");
+  const sessionId = "30000000-0000-4000-8000-000000000001";
+  const task = "Inspect the previous catalog";
+  const route = { workflow_id: "resolve-bug", agent_id: "debugger", model: "auto" };
+  const promptHash = sessions.hash("prompt");
+  const session = sessions.createSessionRecord(root, {
+    session_id: sessionId, task_sha256: sessions.hash(task), ...route,
+    execution_sha256: sessions.hash(JSON.stringify({ task_sha256: sessions.hash(task), workflow_id: route.workflow_id,
+      agent_id: route.agent_id, prompt_sha256: promptHash, model: route.model })),
+    trace_id: crypto.randomUUID(),
+  });
+  sessions.updateSession(session, "interrupted");
+  const request = { slug: document.slug, successor: status.id, reviewer: "Product owner",
+    reason: "Archive the previous version as requested." };
+  const before = featureStatus(root, status.id);
+  const old = require("../packages/spec-engine/src/lifecycle").readFeature(root, document.slug);
+  const originalFiles = [old.manifest.index, old.manifest.document, ...old.manifest.cases.map(item => item.path),
+    `${old.directory}/manifest.json`, `${old.directory}/lifecycle.json`];
+  const bytes = originalFiles.map(file => fs.readFileSync(path.join(root, file)));
+  const archivePreview = archive.previewArchive(root, request);
+  assert.deepEqual(archivePreview.blocked_sessions, [sessionId]);
+  assert.throws(() => archive.archivePredecessor(root, { ...request, confirmSha256: "0".repeat(64) }),
+    /preview changed/);
+
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = (from, to) => {
+      if (String(from) === path.join(root, old.manifest.cases[0].path) &&
+          String(to).includes(`${path.sep}history${path.sep}`)) throw new Error("Injected archive failure");
+      return rename(from, to);
+    };
+    assert.throws(() => archive.archivePredecessor(root, { ...request, confirmSha256: archivePreview.confirm_sha256 }),
+      /Injected archive failure/);
+  } finally {
+    fs.renameSync = rename;
+  }
+  originalFiles.forEach((file, index) => assert.deepEqual(fs.readFileSync(path.join(root, file)), bytes[index]));
+  assert.equal(archive.activeArchives(root).length, 0);
+
+  const { createMcpServer } = require("../packages/mcp-server/src/server");
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+  const server = createMcpServer({ projectRoot: root, packageRoot: path.resolve(__dirname, "..") });
+  const client = new Client({ name: "archive-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await server.close(); });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const previewResult = await client.callTool({ name: "mcpee_specs_archive_preview", arguments: request });
+  assert.ok(!previewResult.isError, previewResult.content[0].text);
+  assert.equal(JSON.parse(previewResult.content[0].text).confirm_sha256, archivePreview.confirm_sha256);
+  const archiveResult = await client.callTool({ name: "mcpee_specs_archive_confirm",
+    arguments: { ...request, confirm_sha256: archivePreview.confirm_sha256 } });
+  assert.ok(!archiveResult.isError, archiveResult.content[0].text);
+  const result = JSON.parse(archiveResult.content[0].text);
+  assert.equal(result.status, "archived");
+  assert.ok(fs.existsSync(path.join(root, result.history)));
+  assert.equal(fs.existsSync(path.join(root, old.directory)), false);
+  assert.equal(fs.existsSync(path.join(root, old.manifest.cases[0].path)), false);
+  assert.throws(() => featureStatus(root, document.slug), /is archived.*restore/i);
+  const after = featureStatus(root, status.id);
+  assert.equal(after.reviews.specification.sha256, before.reviews.specification.sha256);
+  assert.equal(after.specification_approved, before.specification_approved);
+  assert.equal(after.predecessor_archive, result.history);
+  assert.match(fs.readFileSync(path.join(root, "docs/specifications/README.md"), "utf8"), /history \/ historial/);
+  const sourcesAfterArchive = read(root, "knowledge/traceability/source-manifest.json").sources;
+  assert.ok(!sourcesAfterArchive.some(source => source.path === old.manifest.index ||
+    source.path === old.manifest.cases[0].path || source.path.startsWith("docs/specifications/history/")));
+  assert.throws(() => sessions.acquireSession(root, sessionId, { task, ...route, prompt_sha256: promptHash }),
+    /archived specification.*restore/i);
+  const newSession = { session_id: "30000000-0000-4000-8000-000000000002",
+    task_sha256: sessions.hash(task), execution_sha256: "a".repeat(64), ...route, trace_id: crypto.randomUUID() };
+  assert.throws(() => sessions.createSessionRecord(root, { ...newSession, context: old.manifest.index }),
+    /references archived specification paths/);
+  const unrelated = sessions.createSessionRecord(root, { ...newSession, context: "Work on an unrelated task." });
+  assert.throws(() => archive.restoreArchive(root, { slug: document.slug }), /session may be active/);
+  sessions.updateSession(unrelated, "completed");
+  const archivedRecord = archive.activeArchives(root)[0];
+  const archivedCase = path.join(root, archivedRecord.moves.find(move => move.from === old.manifest.cases[0].path).to);
+  const archivedBytes = fs.readFileSync(archivedCase);
+  fs.writeFileSync(archivedCase, "unexpected edit");
+  assert.throws(() => archive.restoreArchive(root, { slug: document.slug }), /archive content changed/);
+  assert.throws(() => sessions.acquireSession(root, sessionId, { task, ...route, prompt_sha256: promptHash }),
+    /archived specification.*restore/i);
+  fs.writeFileSync(archivedCase, archivedBytes);
+  fs.writeFileSync(path.join(root, old.manifest.cases[0].path), "owner conflict");
+  assert.throws(() => archive.restoreArchive(root, { slug: document.slug }), /conflict or are missing/);
+  fs.unlinkSync(path.join(root, old.manifest.cases[0].path));
+  const restored = await client.callTool({ name: "mcpee_specs_archive_restore", arguments: { slug: document.slug } });
+  assert.ok(!restored.isError, restored.content[0].text);
+  assert.equal(JSON.parse(restored.content[0].text).status, "restored");
+  originalFiles.forEach((file, index) => assert.deepEqual(fs.readFileSync(path.join(root, file)), bytes[index]));
+  assert.equal(featureStatus(root, document.slug).reviews.specification.sha256, currentApproval.reviews.specification.sha256);
+  const lease = sessions.acquireSession(root, sessionId, { task, ...route, prompt_sha256: promptHash });
+  lease.release();
+});
+
+test("lifecycle does not report completed tasks when owner decisions still block the feature", async () => {
+  for (const resolution of ["pending", "resolved"]) {
+    const { root, sources, document } = fixture();
+    publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+    publishPhase(root, document.slug, "plan", JSON.stringify(technicalPlan(root)));
+    publishPhase(root, document.slug, "tasks", JSON.stringify(tasks(root)));
+    const directory = workspace(document.slug, root);
+    const decisions = [{ id: "Q-001", scope: "product",
+      question: "Can the catalog use synthetic local data?",
+      answer: "The owner allows synthetic local data.", reviewer: "Owner", resolution }];
+    fs.writeFileSync(path.join(root, directory, "decisions.json"), `${JSON.stringify(decisions, null, 2)}\n`);
+    fs.writeFileSync(path.join(root, directory, "decisions.md"),
+      require("../packages/spec-engine/src/lifecycle").renderDecisions(decisions));
+    const lifecyclePath = path.join(root, directory, "lifecycle.json");
+    const lifecycle = JSON.parse(fs.readFileSync(lifecyclePath, "utf8"));
+    const digest = currentDigest(root, document.slug, "specification");
+    lifecycle.approvals.specification.sha256 = digest;
+    lifecycle.approvals.plan.specification_sha256 = digest;
+    lifecycle.approvals.tasks.specification_sha256 = digest;
+    fs.writeFileSync(lifecyclePath, `${JSON.stringify(lifecycle, null, 2)}\n`);
+    const status = featureStatus(root, document.slug);
+    assert.equal(status.reviews.tasks.approved, true);
+    assert.equal(status.specification_approved, true);
+    assert.equal(resolution === "pending" ? status.pending_decisions : status.unreconciled_decisions, 1);
+    const result = await runSpecificationLifecycle(root, {
+      slug: document.slug, task: "Build the catalog", through: "tasks",
+      execute: () => { assert.fail("Blocked decisions must not trigger execution."); },
+    });
+    assert.equal(result.status, "blocked");
+    assert.equal(result.phases.length, 0);
+    assert.match(result.reason, resolution === "pending" ? /clarify/ : /reconcile-decisions/);
+  }
 });
 
 test("lifecycle stops on real decisions, source drift, execution failures and non-advancing phases", async () => {

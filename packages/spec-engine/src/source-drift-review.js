@@ -26,7 +26,7 @@ const recordSchema = z.object({
 
 function previewSourceDrift(root, slug, sourcePath) {
   const { readFeature, currentDigest } = require("./lifecycle");
-  const { directory, manifest } = readFeature(root, slug);
+  const { manifest } = readFeature(root, slug);
   const specificationSha256 = currentDigest(root, slug, "specification");
   const sources = manifest.sources.filter(source =>
     source.path === sourcePath || source.original_path === sourcePath);
@@ -56,7 +56,7 @@ function previewSourceDrift(root, slug, sourcePath) {
   }
   const snapshot = snapshotSchema.parse({ feature: slug, specification_sha256: specificationSha256,
     source_path: sourcePath, recorded_sha256: recorded, current_sha256: current, coverage });
-  return { ...snapshot, review_sha256: digest(JSON.stringify(snapshot)), specification_path: `${directory}/spec.md` };
+  return { ...snapshot, review_sha256: digest(JSON.stringify(snapshot)), specification_path: manifest.index };
 }
 
 function recordSourceDriftReview(root, { slug, sourcePath, reviewer, findings, confirmSha256 }) {
@@ -84,26 +84,61 @@ function recordSourceDriftReview(root, { slug, sourcePath, reviewer, findings, c
 function relocatedSpecificationDigests(root, slug) {
   const { readFeature, currentDigest, reviewPaths } = require("./lifecycle");
   const { directory, lifecycle } = readFeature(root, slug);
-  const artifacts = reviewPaths(root, slug, "specification").map(file => file.slice(directory.length + 1));
+  let artifacts = reviewPaths(root, slug, "specification");
   let current = currentDigest(root, slug, "specification"), location = directory;
   const digests = new Set([current]);
   for (const transition of [...(lifecycle.transitions || [])].reverse()) {
     if (!transition.report) break;
-    const report = JSON.parse(fs.readFileSync(projectPath(root, transition.report), "utf8"));
+    const reportBytes = fs.readFileSync(projectPath(root, transition.report));
+    if (transition.report_sha256 && digest(reportBytes) !== transition.report_sha256) break;
+    const report = JSON.parse(reportBytes.toString("utf8"));
+    if (transition.reason === "canonical-case-move") {
+      if (report.generated_by !== "mcpee" || report.kind !== "canonical-case-move" ||
+          report.feature !== slug || !Array.isArray(report.specification_artifacts)) {
+        throw new Error(`Invalid canonical case move evidence: ${transition.report}`);
+      }
+      const files = report.specification_artifacts;
+      if (files.length !== artifacts.length || files.some((file, index) =>
+        file.to !== artifacts[index] || typeof file.from !== "string" ||
+        !hash.safeParse(file.previous_sha256).success || !hash.safeParse(file.sha256).success)) break;
+      const before = digest(JSON.stringify(files.map(file => [file.from, file.previous_sha256])));
+      const after = digest(JSON.stringify(files.map(file => [file.to, file.sha256])));
+      if (after !== current) break;
+      digests.add(before);
+      current = before;
+      artifacts = files.map(file => file.from);
+      continue;
+    }
     if (report.generated_by !== "mcpee" || report.kind !== "specification-relocation" ||
         report.feature !== slug || !Array.isArray(report.files)) {
       throw new Error(`Invalid specification relocation evidence: ${transition.report}`);
     }
     if (report.to !== location) break;
+    if (Array.isArray(report.specification_artifacts)) {
+      const files = report.specification_artifacts;
+      if (files.length !== artifacts.length || files.some((file, index) =>
+        file.to !== artifacts[index] || typeof file.from !== "string" ||
+        !hash.safeParse(file.previous_sha256).success || !hash.safeParse(file.sha256).success)) break;
+      const before = digest(JSON.stringify(files.map(file => [file.from, file.previous_sha256])));
+      const after = digest(JSON.stringify(files.map(file => [file.to, file.sha256])));
+      if (after !== current || before !== report.previous_reviews?.specification?.sha256) break;
+      digests.add(before);
+      current = before;
+      location = report.from;
+      artifacts = files.map(file => file.from);
+      continue;
+    }
     const files = artifacts.map(name => {
-      const matches = report.files.filter(file => file.from === `${report.from}/${name}` &&
-        file.to === `${report.to}/${name}`);
+      const matches = report.files.filter(file => file.from === `${report.from}/${name.slice(location.length + 1)}` &&
+        file.to === name);
+      if (!matches.length) return null;
       if (matches.length !== 1 || !hash.safeParse(matches[0].previous_sha256).success ||
           !hash.safeParse(matches[0].sha256).success) {
-        throw new Error(`Invalid specification relocation artifacts: ${transition.report}`);
+        throw new Error(`Invalid specification relocation artifact ${name}: ${transition.report}`);
       }
       return matches[0];
     });
+    if (files.some(file => !file)) break;
     const before = digest(JSON.stringify(files.map(file => [file.from, file.previous_sha256])));
     const after = digest(JSON.stringify(files.map(file => [file.to, file.sha256])));
     // Follow exact relocation evidence, never a content revision or a restored approval alone.
@@ -111,6 +146,7 @@ function relocatedSpecificationDigests(root, slug) {
     digests.add(before);
     current = before;
     location = report.from;
+    artifacts = files.map(file => file.from);
   }
   return digests;
 }

@@ -15,7 +15,7 @@ const {
   run: runCli,
   synchronizeAfterCopilotChanges,
 } = require("../packages/cli/src/cli");
-const { RUN_STAGES, writeRunReport } = require("../packages/execution-engine/src/run-report");
+const { RUN_STAGES, summarizeRunTelemetry, writeRunReport } = require("../packages/execution-engine/src/run-report");
 const {
   createCopilotHooks,
   createPermissionRequestHandler,
@@ -39,7 +39,7 @@ const {
   writeLocalTelemetryExport,
   writeLocalTelemetryEventsExport,
 } = require("../packages/core/src/telemetry");
-const { addMemory, listMemory } = require("../packages/memory-engine/src/memory");
+const { addMemory, listMemory, removeMemory, searchMemory } = require("../packages/memory-engine/src/memory");
 const {
   classifySource,
   syncProject,
@@ -64,6 +64,9 @@ const {
   capabilityRegistry,
   detectProjectCapabilities,
   manageCapability,
+  mergeThreeWay,
+  previewCatalogMerge,
+  confirmCatalogMerge,
   readCatalog,
   renderCatalog,
   GENERATED_MARKER,
@@ -72,7 +75,6 @@ const {
 } = require("../packages/copilot-renderer/src/render");
 const { evaluateExecution, loadRunSpec } = require("../packages/evaluation-engine/src/evaluate");
 const { decideLearning, listLearning, proposeLearning } = require("../packages/learning-engine/src/learning");
-const { searchMemory } = require("../packages/memory-engine/src/memory");
 const { generateProjectDocumentation } = require("../packages/documentation-engine/src/generate");
 const { routeTask } = require("../packages/routing-engine/src/route");
 const { summarizeInventory } = require("../packages/cloud-engine/src/cli-evidence");
@@ -113,7 +115,7 @@ after(() => {
   for (const root of temporaryRoots) fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("installation and refresh deliver single-phase guidance without replacing owner instructions", () => {
+test("installation delivers single-phase guidance and refresh preserves customized instructions", () => {
   const root = temporaryProject();
   const ownerPath = path.join(root, ".github/copilot-instructions.md");
   fs.mkdirSync(path.dirname(ownerPath), { recursive: true });
@@ -124,9 +126,11 @@ test("installation and refresh deliver single-phase guidance without replacing o
   assert.match(contract, /pass `task` only/);
   assert.match(contract, /Never set\n`through=tasks` merely to generate a plan/);
   assert.match(contract, /tasks does not block planning; implementation still requires/);
-  fs.writeFileSync(contractPath, contract.replace(/Preserve the requested phase[\s\S]*?(?=Git is optional)/, ""));
-  initializeProject(root);
-  assert.equal(fs.readFileSync(contractPath, "utf8"), contract);
+  const customized = contract.replace(/Preserve the requested phase[\s\S]*?(?=Git is optional)/, "");
+  fs.writeFileSync(contractPath, customized);
+  const refreshed = initializeProject(root);
+  assert.equal(fs.readFileSync(contractPath, "utf8"), customized);
+  assert.ok(refreshed.catalog.conflicts.includes(".github/instructions/mcpee-catalog.instructions.md"));
   assert.equal(fs.readFileSync(ownerPath, "utf8"), "Owner instructions remain authoritative.\n");
 });
 
@@ -196,6 +200,26 @@ test("init creates the project structure and preserves existing user files", () 
   assert.equal(lock.catalog_sha256, readCatalog().digest);
   const rawCatalog = fs.readFileSync(path.resolve(__dirname, "../catalog/catalog.json"), "utf8");
   assert.notEqual(lock.catalog_sha256, crypto.createHash("sha256").update(rawCatalog).digest("hex"));
+});
+
+test("generated project instructions separate repository maintenance from product approval gates", () => {
+  const root = temporaryProject();
+  initializeProject(root);
+  const instructions = fs.readFileSync(path.join(root, ".github/copilot-instructions.md"), "utf8");
+  assert.match(instructions, /Repository-only work[\s\S]*does not require a product specification/);
+  assert.match(instructions, /The user's task authorizes ordinary, task-scoped local file creation and edits/);
+  assert.doesNotMatch(instructions, /Human approval is required before any file write/);
+});
+
+test("generated instructions offer a safe local fallback when mcpee_run is unavailable", () => {
+  const root = temporaryProject();
+  initializeProject(root);
+  const instructions = fs.readFileSync(path.join(root, ".github/instructions/mcpee-catalog.instructions.md"), "utf8");
+  assert.match(instructions, /mcpee_run` is unavailable[\s\S]*mcpee run --task[\s\S]*--project/);
+  assert.match(instructions, /interactive terminal[\s\S]*context-transfer approval/);
+  assert.match(instructions, /original request and constraints/);
+  assert.match(instructions, /cannot obtain approval[\s\S]*stop[\s\S]*report/);
+  assert.match(instructions, /do not retry.*running/i);
 });
 
 test("init selects user-chosen agents for projects without code and preserves capability management", () => {
@@ -732,23 +756,60 @@ test("catalog renderer preserves user files and removes only obsolete MCPEE-owne
 
   const manifestPath = path.join(root, ".mcpee/generated/catalog-manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const userAgentRelative = ".github/agents/mcpee-backend.agent.md";
+  manifest.files = manifest.files.filter((relative) => relative !== userAgentRelative);
+  delete manifest.file_sha256[userAgentRelative];
+  const generatedAgent = manifest.files.find((relative) => relative.startsWith(".github/agents/"));
+  const generatedAgentPath = path.join(root, generatedAgent);
+  const generatedAgentContent = fs.readFileSync(generatedAgentPath, "utf8");
+  fs.writeFileSync(generatedAgentPath, `${generatedAgentContent}\n# Local customization\n`);
+  const updatableSkill = manifest.files.find((relative) => relative.endsWith("/SKILL.md"));
+  const updatableSkillPath = path.join(root, updatableSkill);
+  const updatableSkillContent = fs.readFileSync(updatableSkillPath, "utf8");
+  const previousSkillContent = `${GENERATED_MARKER}\n# Previous catalog version\n`;
+  fs.writeFileSync(updatableSkillPath, previousSkillContent);
+  manifest.file_sha256[updatableSkill] = crypto.createHash("sha256")
+    .update(previousSkillContent)
+    .digest("hex");
   const staleRelative = ".github/prompts/mcpee-obsolete.prompt.md";
   const stalePath = path.join(root, staleRelative);
   fs.mkdirSync(path.dirname(stalePath), { recursive: true });
-  fs.writeFileSync(stalePath, `${GENERATED_MARKER}\n# Old generated prompt\n`);
+  const staleContent = `${GENERATED_MARKER}\n# Old generated prompt\n`;
+  fs.writeFileSync(stalePath, staleContent);
   manifest.files.push(staleRelative);
+  manifest.file_sha256[staleRelative] = crypto.createHash("sha256").update(staleContent).digest("hex");
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
   const result = renderCatalog(root);
-  assert.equal(result.counts.preserved, 1);
+  assert.equal(result.counts.preserved, 2);
   assert.equal(result.counts.removed, 1);
+  assert.ok(result.counts.updated > 0);
   assert.ok(result.counts.unchanged > 0);
+  assert.deepEqual(
+    [...result.conflicts].sort(),
+    [".github/agents/mcpee-backend.agent.md", generatedAgent].sort(),
+  );
   assert.equal(fs.readFileSync(userAgent, "utf8"), "# My customized backend agent\n");
+  assert.equal(
+    fs.readFileSync(generatedAgentPath, "utf8"),
+    `${generatedAgentContent}\n# Local customization\n`,
+  );
+  assert.equal(fs.readFileSync(updatableSkillPath, "utf8"), updatableSkillContent);
   assert.equal(fs.existsSync(stalePath), false);
   assert.equal(fs.existsSync(path.dirname(stalePath)), false);
+  const cliResult = spawnSync(process.execPath, [
+    cli, "capabilities", "update", "--project", root,
+  ], { encoding: "utf8" });
+  assert.equal(cliResult.status, 0, cliResult.stderr);
+  assert.match(cliResult.stderr, /Local edits were preserved/);
+  assert.ok(cliResult.stderr.includes(generatedAgent));
+  assert.equal(
+    fs.readFileSync(generatedAgentPath, "utf8"),
+    `${generatedAgentContent}\n# Local customization\n`,
+  );
 });
 
-test("workflows render as Copilot skills and replace legacy or VS Code-migrated prompt output", () => {
+test("workflows render as skills and preserve local edits to managed or obsolete assets", () => {
   const root = temporaryProject();
   initializeProject(root, { initialAgents: [] });
   manageCapability(root, "install", "workflow", "deliver-feature");
@@ -769,21 +830,26 @@ test("workflows render as Copilot skills and replace legacy or VS Code-migrated 
     assert.match(directory, /^[a-z0-9-]{1,64}$/);
   }
 
-  // Simulate VS Code's prompt-to-skill migration and an older MCPEE manifest listing the prompt.
-  fs.writeFileSync(skillPath, `---\nname: mcpee-deliver-feature\ndescription: "x"\ndisable-model-invocation: true\n---\n${GENERATED_MARKER}\n`);
+  // Simulate a local edit and an older MCPEE manifest listing the obsolete prompt.
+  const localSkillEdit = `---\nname: mcpee-deliver-feature\ndescription: "x"\ndisable-model-invocation: true\n---\n${GENERATED_MARKER}\n`;
+  fs.writeFileSync(skillPath, localSkillEdit);
   const legacyRelative = ".github/prompts/mcpee-deliver-feature.prompt.md";
   const legacyPath = path.join(root, legacyRelative);
   fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
-  fs.writeFileSync(legacyPath, `---\nagent: mcpee-orchestrator\n---\n${GENERATED_MARKER}\n`);
+  const legacyContent = `---\nagent: mcpee-orchestrator\n---\n${GENERATED_MARKER}\n`;
+  fs.writeFileSync(legacyPath, legacyContent);
   const manifestPath = path.join(root, ".mcpee/generated/catalog-manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   manifest.files.push(legacyRelative);
+  manifest.file_sha256[legacyRelative] = crypto.createHash("sha256").update(legacyContent).digest("hex");
+  delete manifest.file_sha256[".github/skills/mcpee-deliver-feature/SKILL.md"];
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
   const result = renderCatalog(root);
   assert.equal(result.counts.removed, 1);
+  assert.deepEqual(result.conflicts, [".github/skills/mcpee-deliver-feature/SKILL.md"]);
   assert.equal(fs.existsSync(legacyPath), false);
-  assert.equal(fs.readFileSync(skillPath, "utf8"), content);
+  assert.equal(fs.readFileSync(skillPath, "utf8"), localSkillEdit);
 
   const userSkill = "---\nname: mcpee-deliver-feature\ndescription: mine\n---\n# My workflow\n";
   fs.writeFileSync(skillPath, userSkill);
@@ -791,8 +857,101 @@ test("workflows render as Copilot skills and replace legacy or VS Code-migrated 
   assert.equal(fs.readFileSync(skillPath, "utf8"), userSkill);
 
   fs.writeFileSync(skillPath, content);
-  manageCapability(root, "remove", "workflow", "deliver-feature");
-  assert.equal(fs.existsSync(path.dirname(skillPath)), false);
+  const removal = manageCapability(root, "remove", "workflow", "deliver-feature");
+  assert.deepEqual(removal.conflicts, [".github/skills/mcpee-deliver-feature/SKILL.md"]);
+  assert.equal(fs.readFileSync(skillPath, "utf8"), content);
+});
+
+test("three-way catalog merge combines disjoint edits and flags overlapping edits", () => {
+  const base = `${GENERATED_MARKER}\nFirst\nSecond\nThird\n`;
+  const local = `${GENERATED_MARKER}\nLocal first\nSecond\nThird\n`;
+  const remote = `${GENERATED_MARKER}\nFirst\nSecond\nCatalog third\n`;
+  const merged = mergeThreeWay(base, local, remote);
+  assert.equal(merged.mode, "automatic");
+  assert.equal(merged.content, `${GENERATED_MARKER}\nLocal first\nSecond\nCatalog third\n`);
+
+  const conflict = mergeThreeWay(base, local, `${GENERATED_MARKER}\nCatalog first\nSecond\nThird\n`);
+  assert.equal(conflict.mode, "manual");
+  assert.match(conflict.content, /^<<<<<<< LOCAL$/m);
+  assert.match(conflict.content, /^>>>>>>> CATALOG$/m);
+  assert.equal(mergeThreeWay(base, base, remote).content, remote);
+});
+
+test("catalog merge requires digest confirmation, verifies a backup, and records the local override", () => {
+  const root = temporaryProject();
+  initializeProject(root, { initialAgents: [] });
+  manageCapability(root, "install", "workflow", "deliver-feature");
+  const relative = ".github/skills/mcpee-deliver-feature/SKILL.md";
+  const destination = path.join(root, relative);
+  const original = fs.readFileSync(destination, "utf8");
+  const local = `${original}\n# Local customization\n`;
+  fs.writeFileSync(destination, local);
+  assert.ok(renderCatalog(root).conflicts.includes(relative));
+
+  const previewResult = spawnSync(process.execPath, [
+    cli, "capabilities", "merge-preview", relative, "--project", root,
+  ], { encoding: "utf8" });
+  assert.equal(previewResult.status, 0, previewResult.stderr);
+  const proposalId = previewResult.stdout.match(/Merge proposal ([0-9a-f-]{36})/)?.[1];
+  assert.ok(proposalId);
+  const candidatePath = path.join(root, `.mcpee/merge-proposals/${proposalId}.candidate`);
+  const candidate = fs.readFileSync(candidatePath, "utf8");
+  assert.equal(candidate, local);
+  const candidateSha256 = crypto.createHash("sha256").update(candidate).digest("hex");
+  const wrongDigest = spawnSync(process.execPath, [
+    cli, "capabilities", "merge-confirm", proposalId, "--confirm-sha256", "0".repeat(64), "--project", root,
+  ], { encoding: "utf8" });
+  assert.notEqual(wrongDigest.status, 0);
+  assert.equal(fs.readFileSync(destination, "utf8"), local);
+
+  const confirmation = spawnSync(process.execPath, [
+    cli, "capabilities", "merge-confirm", proposalId, "--confirm-sha256", candidateSha256, "--project", root,
+  ], { encoding: "utf8" });
+  assert.equal(confirmation.status, 0, confirmation.stderr);
+  assert.equal(fs.readFileSync(destination, "utf8"), local);
+  const backupPath = path.join(root, `.mcpee/reports/catalog-merges/${proposalId}/original.txt`);
+  assert.equal(fs.readFileSync(backupPath, "utf8"), local);
+  assert.deepEqual(renderCatalog(root).conflicts, []);
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, ".mcpee/generated/catalog-manifest.json"), "utf8"));
+  assert.equal(manifest.local_overrides[relative].sha256, candidateSha256);
+});
+
+test("catalog merge without a verified ancestor stays manual and rejects unresolved markers", () => {
+  const root = temporaryProject();
+  initializeProject(root, { initialAgents: [] });
+  manageCapability(root, "install", "workflow", "deliver-feature");
+  const relative = ".github/skills/mcpee-deliver-feature/SKILL.md";
+  const destination = path.join(root, relative);
+  const original = fs.readFileSync(destination, "utf8");
+  const local = `${original}\n# Local customization\n`;
+  fs.writeFileSync(destination, local);
+  const manifestPath = path.join(root, ".mcpee/generated/catalog-manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  delete manifest.baseline_files[relative];
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  assert.ok(renderCatalog(root).conflicts.includes(relative));
+
+  const preview = previewCatalogMerge(root, relative);
+  assert.equal(preview.mode, "manual");
+  const candidatePath = path.join(root, preview.candidate_path);
+  const candidate = fs.readFileSync(candidatePath, "utf8");
+  assert.match(candidate, /^<<<<<<< LOCAL$/m);
+  fs.writeFileSync(destination, `${local}\nConcurrent edit\n`);
+  assert.throws(() => confirmCatalogMerge(root, preview.proposal_id, preview.candidate_sha256),
+    /local file changed/);
+  fs.writeFileSync(destination, local);
+  assert.throws(() => confirmCatalogMerge(root, preview.proposal_id, preview.candidate_sha256),
+    /unresolved conflict markers/);
+  assert.equal(fs.readFileSync(destination, "utf8"), local);
+
+  const remote = fs.readFileSync(path.join(root, preview.remote_path), "utf8");
+  const resolved = `${remote}\n# Local customization\n`;
+  fs.writeFileSync(candidatePath, resolved);
+  const resolvedSha256 = crypto.createHash("sha256").update(resolved).digest("hex");
+  const applied = confirmCatalogMerge(root, preview.proposal_id, resolvedSha256);
+  assert.equal(applied.status, "applied");
+  assert.equal(fs.readFileSync(destination, "utf8"), resolved);
+  assert.equal(fs.readFileSync(path.join(root, applied.backup_path), "utf8"), local);
 });
 
 test("project init upgrades only explicitly authorized runtime and hook registration", () => {
@@ -824,7 +983,7 @@ test("project init upgrades only explicitly authorized runtime and hook registra
   assert.ok(refreshed.updated.includes(".mcpee/runtime/copilot-hook.cjs"));
   assert.ok(refreshed.updated.includes(".github/hooks/mcpee-observability.json (preToolUse approval hook added)"));
   assert.match(fs.readFileSync(hookPath, "utf8"), /assessCopilotToolCall/);
-  assert.match(fs.readFileSync(hookPath, "utf8"), /newFilesOnly: true/);
+  assert.doesNotMatch(fs.readFileSync(hookPath, "utf8"), /newFilesOnly: true/);
   assert.equal(approvalHookInstalled(root), true);
   const updatedConfig = JSON.parse(fs.readFileSync(configPath, "utf8"));
   assert.ok(updatedConfig.hooks.postToolUse);
@@ -887,6 +1046,7 @@ test("installed Copilot hook records real sanitized input and enforces preToolUs
     cwd: root,
     input: JSON.stringify(input),
   });
+
   const [event] = readEvents(root).filter((item) => item.event_name === "userPromptSubmitted");
   assert.equal(event.session_id, "session-1");
   assert.equal(event.source_event_id, "event-1");
@@ -924,11 +1084,14 @@ test("installed Copilot hook records real sanitized input and enforces preToolUs
   for (const [toolName, toolArgs] of [
     ["skill", { skill: "mcpee-requirements-discovery" }],
     ["tool_search_tool", { query: "mcpee_run" }],
+    ["ask_user", { message: "Choose an option", requestedSchema: { properties: {} } }],
+    ["task_complete", { summary: "Finished the requested task." }],
     ["mcpee_run", { task: "Write functional specifications" }],
     ["mcpee_run_status", { run_id: "existing-run" }],
     ["mcpee_run_cancel", { run_id: "existing-run" }],
     ["mcp__mcpee__mcpee_run_status", { run_id: "existing-run" }],
     ["mcp_mcpee_mcpee_run_status", { run_id: "existing-run" }],
+    ["mcpee-mcpee_repository_status", {}],
   ]) {
     const discovery = spawnSync(process.execPath, [hook, "preToolUse"], {
       cwd: root,
@@ -1000,6 +1163,36 @@ test("installed Copilot hook records real sanitized input and enforces preToolUs
   });
   assert.notEqual(failure.status, 0);
   assert.match(failure.stderr, /Invalid JSON payload/);
+});
+
+test("installed Copilot hook permits ordinary existing edits while retaining sensitive action gates", () => {
+  const root = temporaryProject();
+  initializeProject(root);
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  fs.writeFileSync(path.join(root, "src", "app.js"), "old content\n");
+  const hook = path.join(root, ".mcpee/runtime/copilot-hook.cjs");
+  for (const [toolName, toolArgs, expected] of [
+    ["edit_file", { fileName: "src/app.js" }, "allow"],
+    ["apply_patch", "*** Begin Patch\n*** Update File: src/app.js\n@@\n-old content\n+new content\n*** End Patch\n", "allow"],
+    ["apply_patch", "*** Begin Patch\n*** Add File: src/app.js\n+replacement\n*** End Patch\n", "deny"],
+    ["apply_patch", "*** Begin Patch\n*** Add File: src/new.js\n+new content\n*** End Patch\n", "allow"],
+    ["write_file", { fileName: "src/app.js" }, "deny"],
+    ["apply_patch", "*** Begin Patch\n*** Delete File: src/app.js\n*** End Patch\n", "deny"],
+    ["edit_file", { fileName: "package.json" }, "deny"],
+    ["edit_file", { fileName: ".github/workflows/release.yml" }, "deny"],
+    ["edit_file", { fileName: ".env" }, "deny"],
+    ["edit_file", { fileName: "../outside.js" }, "deny"],
+    ["shell", { command: "npm test" }, "deny"],
+  ]) {
+    const result = spawnSync(process.execPath, [hook, "preToolUse"], {
+      cwd: root,
+      input: JSON.stringify({ toolName, toolArgs }),
+      encoding: "utf8",
+      env: { ...process.env, MCPEE_NON_INTERACTIVE: "1" },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).permissionDecision, expected, `${toolName} ${JSON.stringify(toolArgs)}`);
+  }
 });
 
 test("telemetry redacts secrets and reports damaged JSONL instead of hiding it", () => {
@@ -1097,7 +1290,7 @@ test("trace CLI exports all redacted events matching a trace ID", () => {
   assert.doesNotMatch(JSON.stringify(exported), /API_TOKEN=placeholder/);
 });
 
-test("memory is an explicit, evidence-linked, redacted local record", () => {
+test("memory is an explicit, evidence-linked, redacted local record", async () => {
   const root = temporaryProject();
   initializeProject(root);
   fs.mkdirSync(path.join(root, "docs"), { recursive: true });
@@ -1126,6 +1319,10 @@ test("memory is an explicit, evidence-linked, redacted local record", () => {
   assert.equal(memoryLayer.attributes.candidate_count, 1);
   assert.equal(memoryLayer.attributes.selected_count, 0);
   assert.equal(memoryLayer.attributes.excluded_stale_count, 1);
+  assert.equal(await runCli(["memory", "remove", entry.id, "--project", root]), 0);
+  assert.equal(listMemory(root).some((memory) => memory.id === entry.id), false);
+  assert.equal(searchMemory(root, "local storage").length, 0);
+  assert.throws(() => removeMemory(root, entry.id), /Memory entry not found/);
   assert.throws(() => addMemory(root, { kind: "unknown", text: "no" }), /Unsupported memory kind/);
   assert.throws(() => addMemory(root, {
     kind: "decision",
@@ -1311,10 +1508,20 @@ test("post-change completion validates before generating documentation", async (
   installFakeCodeGraph(root);
   fs.writeFileSync(path.join(root, "src/app.js"), "export const value = 2;\n");
 
+  const progress = [];
   const result = await synchronizeAfterCopilotChanges(root, ["src/app.js"], "verify-runtime", {
     approveSync: async () => true,
+    onProgress: event => progress.push(event),
   });
   assert.equal(result, 0);
+  assert.deepEqual(progress.map(event => [event.stage, event.status]), [
+    ["indexing", "indexing"], ["validation", "starting"],
+  ]);
+  for (const name of ["copilot.post_change_index.completed", "copilot.post_change_checks.completed"]) {
+    const event = readEvents(root).find(item => item.event_name === name);
+    assert.ok(event);
+    assert.ok(Number.isInteger(event.attributes.duration_ms) && event.attributes.duration_ms >= 0);
+  }
   assert.ok(fs.existsSync(path.join(root, "docs/generated/project-overview.md")));
   const completion = readEvents(root).find((event) =>
     event.event_name === "copilot.post_change_validation.completed");
@@ -1416,13 +1623,25 @@ test("run lifecycle reports account for all stages using evidence, not model cla
   };
   const execution = { sessionId: "run-report-session", changedPaths: ["src/app.js"] };
   const events = [
-    { event_name: "copilot.execution.started", session_id: execution.sessionId, timestamp: "2026-10-09T12:00:00.000Z" },
-    { event_name: "copilot.execution.completed", session_id: execution.sessionId, attributes: { outcome: "success" } },
+    { event_name: "mcpee.cli.run.started", trace_id: "run-report-trace",
+      attributes: { context_mode: "repomix-selected-sources" } },
+    { event_name: "copilot.data_transfer.approval", trace_id: "run-report-trace",
+      attributes: { decision: "approved", context_kind: "grounded", context_retrieval: "hybrid",
+        context_bytes: 420, selected_source_count: 2 } },
+    { event_name: "copilot.execution.started", session_id: execution.sessionId,
+      trace_id: "run-report-trace", timestamp: "2026-12-05T12:00:00.000Z",
+      attributes: { context_mode: "grounded-local-evidence", context_retrieval: "hybrid",
+        context_source_count: 2, context_bytes: 420 } },
+    { event_name: "copilot.execution.completed", session_id: execution.sessionId,
+      trace_id: "run-report-trace", attributes: { outcome: "success" } },
   ];
+  for (const event of events) recordEvent(root, event);
+  const telemetrySummary = summarizeRunTelemetry(root, "Add an example feature", execution.sessionId);
   const report = writeRunReport(root, {
     task: "Add an example feature",
     plan,
     execution,
+    telemetrySummary,
     postChange: {
       validation: {
         status: "passed",
@@ -1432,9 +1651,20 @@ test("run lifecycle reports account for all stages using evidence, not model cla
       documentation: { refreshed: true, files: ["docs/generated/project-overview.md"] },
       learning: { proposal_ids: ["review-only-learning-proposal"] },
     },
-    events,
   });
   assert.equal(report.status, "completed");
+  assert.deepEqual(report.context, {
+    requested_mode: "repomix-selected-sources",
+    used_mode: "grounded-local-evidence",
+    retrieval: "hybrid",
+    source_count: 2,
+    byte_count: 420,
+  });
+  assert.deepEqual(report.workflow_evidence, {
+    selected_workflow_id: "deliver-feature",
+    execution_status: "completed",
+    acceptance_status: "not-verified",
+  });
   assert.deepEqual(report.stages.map((stage) => stage.id), RUN_STAGES);
   assert.deepEqual(report.stages.map((stage) => stage.status), [
     "completed", "completed", "completed", "completed",
@@ -1471,6 +1701,22 @@ test("run lifecycle reports account for all stages using evidence, not model cla
   const persisted = JSON.parse(fs.readFileSync(path.join(root, pending.file), "utf8"));
   assert.equal(persisted.status, "blocked");
   assert.deepEqual(persisted.stages[4].evidence[1], { kind: "pending-canonical-checks", checks: pendingChecks });
+
+  const noChangesPending = writeRunReport(root, {
+    task: "Resume with checks pending", plan,
+    execution: { sessionId: execution.sessionId, changedPaths: [] }, events,
+    postChange: { validation: { status: "blocked", pending_checks: pendingChecks } },
+  });
+  assert.equal(noChangesPending.status, "blocked");
+  assert.equal(noChangesPending.stages[4].status, "blocked");
+  assert.deepEqual(noChangesPending.stages[4].evidence[0].checks, pendingChecks);
+  const failedWithPending = writeRunReport(root, {
+    task: "Resume with failed and pending checks", plan,
+    execution: { sessionId: execution.sessionId, changedPaths: [] }, events,
+    postChange: { validation: { status: "failed", pending_checks: pendingChecks } },
+  });
+  assert.equal(failedWithPending.stages[4].status, "failed");
+  assert.equal(failedWithPending.status, "failed");
 
   const planning = writeRunReport(root, {
     task: "Create a canonical plan for a documentation-only specification",
@@ -2062,7 +2308,7 @@ test("Copilot execution rejects unauthenticated runtimes before creating a sessi
   assert.deepEqual(calls, ["start", "stop"]);
 });
 
-test("Copilot approval channel errors abort execution even when the SDK swallows hook failures", async () => {
+for (const noDecision of [false, true]) test(`Copilot approval ${noDecision ? "without a decision" : "channel errors"} aborts execution even when the SDK swallows hook failures`, async () => {
   const root = temporaryProject();
   initializeProject(root);
   const calls = [], progress = [];
@@ -2089,12 +2335,17 @@ test("Copilot approval channel errors abort execution even when the SDK swallows
     workflow: { id: "resolve-bug" }, agent: { id: "debugger" },
   }, {
     approved: true, interactive: true, clientFactory: () => client,
-    approveTool: async () => { throw new Error("Approval request timed out"); },
+    approveTool: async () => {
+      const error = new Error(noDecision ? "Approval request closed" : "Approval request timed out");
+      if (noDecision) error.code = "approval-no-decision";
+      throw error;
+    },
     onProgress: update => progress.push(update),
-  }), /Approval channel failed.*timed out/);
+  }), noDecision ? /Approval ended without a decision.*closed/ : /Approval channel failed.*timed out/);
   assert.deepEqual(calls, ["abort", "disconnect", "stop"]);
-  assert.ok(progress.some(update => update.status === "approval-error"));
-  assert.ok(readEvents(root).some(event => event.event_name === "copilot.approval.failed"));
+  assert.ok(progress.some(update => update.status === (noDecision ? "approval-no-decision" : "approval-error")));
+  assert.ok(readEvents(root).some(event =>
+    event.event_name === (noDecision ? "copilot.approval.no_decision" : "copilot.approval.failed")));
 });
 
 test("Copilot failure telemetry preserves file mutations for post-change recovery", async () => {
@@ -2696,6 +2947,13 @@ test("local embeddings build traceable chunks and produce a bounded grounded con
   assert.equal(lexical.vector_candidate_count, 0);
   assert.equal(lexical.selected_vector_count, 0);
   assert.ok(lexical.selected_lexical_count > 0);
+  assert.ok(lexical.evidence.some(item => item.source_path === "knowledge/sources/business/refunds.md"));
+  const excluded = await searchGroundedContext(root, "refund handling", {
+    maxTokens: 512, excludeSourcePrefixes: ["knowledge/sources/business/"],
+  });
+
+  assert.equal(excluded.evidence.some(item => item.source_path === "knowledge/sources/business/refunds.md"), false);
+  assert.doesNotMatch(excluded.context, /Support staff verify refunds/);
   await assert.rejects(searchGroundedContext(root, "refund", { maxTokens: 0 }), /maxTokens/);
   assert.equal(readEvents(root).findLast(event =>
     event.event_name === "context.layer.completed").attributes.outcome, "failure");
@@ -2966,7 +3224,7 @@ test("documentation generation preserves custom output and routes requests from 
   assert.ok(plan.knowledge.some((entry) => entry.source_path === "knowledge/sources/technical/database.md"));
   assert.ok(plan.knowledge_graph.some((entry) => entry.graph === "unified"));
   assert.equal(plan.execution, "plan-only; no agent or tool was invoked");
-  const backendPlan = routeTask(root, "Implement a backend API feature with authorization and idempotency.");
+  const backendPlan = routeTask(root, "Implement backend API authorization and idempotency.");
   assert.equal(backendPlan.workflow.id, "deliver-feature");
   assert.equal(backendPlan.agent.id, "backend");
   assert.match(backendPlan.agent.guidance, /Service boundaries, domain logic, API behavior/);
@@ -3047,6 +3305,8 @@ test("documentation generation preserves custom output and routes requests from 
     /decommission/.test(item.guidance) &&
     /tested recovery/.test(item.guidance)));
   const ordinaryFeaturePlan = routeTask(root, "Implement a small backend API feature.");
+  assert.equal(ordinaryFeaturePlan.workflow.id, "refine-backlog");
+  assert.equal(ordinaryFeaturePlan.specification_workspace.requested_stage, "specification");
   assert.deepEqual(ordinaryFeaturePlan.playbooks, []);
   const backlogPlan = routeTask(root, "Refine the backlog and split this user story into measurable acceptance criteria.");
   assert.equal(backlogPlan.workflow.id, "refine-backlog");
@@ -3141,12 +3401,13 @@ test("documentation generation preserves custom output and routes requests from 
   assert.equal(fallbackPlan.fallback, "No route keyword matched; selected understand-project.");
 });
 
-test("routing fails closed when the required CodeGraph index is missing", () => {
+test("routing reports missing CodeGraph and blocks explicit symbol search", () => {
   const root = temporaryProject();
   fs.writeFileSync(path.join(root, "app.js"), "module.exports = () => 'application code';\n");
   initializeProject(root);
   syncProject(root);
-  assert.throws(() => routeTask(root, "Understand the project"), /CodeGraph is required.*not ready/);
+  assert.equal(routeTask(root, "Understand the project").knowledge_graph_status.codegraph, "unavailable");
+  assert.throws(() => routeTask(root, "Search CodeGraph for symbols"), /requires CodeGraph symbol search/);
 });
 
 test("database-only recovery uses installed database controls without requiring a cloud agent", () => {
@@ -4634,8 +4895,8 @@ test("one init extracts brownfield implementation and assertions across arbitrar
   assert.equal(second.index_path, latest.index_path);
   const newSource = path.join(root, "custom/frontend/modules/accounts/changed.ts");
   fs.writeFileSync(newSource, "export function changed(value) {\n  if (!value) return false;\n  return true;\n}\n");
-  const syncOutput = execFileSync(process.execPath, [cli, "sync", "--project", root], { encoding: "utf8" });
-  assert.match(syncOutput, /specification proposals created/);
+  const syncOutput = execFileSync(process.execPath, [cli, "sync", "--index-only", "--project", root], { encoding: "utf8" });
+  assert.match(syncOutput, /non-authoritative static evidence inventories created/);
   const updated = JSON.parse(fs.readFileSync(latestPath, "utf8"));
   assert.notEqual(updated.index_path, second.index_path);
   assert.equal(fs.readFileSync(editedPath, "utf8"), edited);
@@ -4646,7 +4907,7 @@ test("one init extracts brownfield implementation and assertions across arbitrar
   assert.equal(fs.existsSync(path.join(root, "specs/approved")), false);
 });
 
-test("greenfield init through reviewed requirements, implementation, real tests and drift is reproducible locally", () => {
+test("legacy ratification remains unverified despite manually run tests and preserves drift evidence", () => {
   const { listBrownfieldSpecs, prepareApprovedSpecContext, checkSpecDrift } = require("../packages/spec-engine/src/brownfield");
   const root = temporaryProject();
   installFakeCodeGraph(root);
@@ -4657,7 +4918,7 @@ test("greenfield init through reviewed requirements, implementation, real tests 
   assert.ok(initial.every((item) => item.status !== "approved"));
   const requirementPath = path.join(root, "requirements.md");
   fs.writeFileSync(requirementPath, "# Invoice requirement\n\nReturn the sum of nonnegative invoice lines. Reject negative values without side effects.\n");
-  invoke("sync");
+  invoke("sync", "--index-only");
   const latestPath = path.join(root, ".mcpee/specs/latest.json");
   const latest = JSON.parse(fs.readFileSync(latestPath, "utf8"));
   const proposal = latest.proposals.find((item) => {
@@ -4674,14 +4935,14 @@ test("greenfield init through reviewed requirements, implementation, real tests 
   fs.writeFileSync(filename, reviewed);
   const digest = crypto.createHash("sha256").update(reviewed).digest("hex");
   invoke("specs", "ratify", "--slug", proposal.slug, "--reviewer", "Local acceptance fixture owner", "--confirm-sha256", digest);
-  const approved = listBrownfieldSpecs(root).find((item) => item.status === "approved");
+  const approved = listBrownfieldSpecs(root).find((item) => item.status === "approved-unverified");
   assert.ok(approved);
   const approvedPath = path.join(root, approved.path);
   const contract = fs.readFileSync(approvedPath, "utf8");
   const plan = routeTask(root, "Implement invoice totals");
-  assert.ok(plan.approved_specs.some((item) => item.path === approved.path));
-  const context = prepareApprovedSpecContext(root, plan);
-  assert.match(context.content, /Given \[2, 3\], return 5/);
+  assert.ok(!plan.approved_specs.some((item) => item.path === approved.path));
+  assert.throws(() => prepareApprovedSpecContext(root, { approved_specs: [approved] }),
+    /no implementation verification/);
   fs.writeFileSync(path.join(root, "invoice.js"), [
     "exports.total = (lines) => {",
     '  if (lines.some((value) => value < 0)) throw new RangeError("negative invoice");',
@@ -4705,11 +4966,12 @@ test("greenfield init through reviewed requirements, implementation, real tests 
     encoding: "utf8", env: testEnvironment,
   });
   assert.match(tests, /(?:pass 2|# pass 2)/);
-  invoke("sync");
+  invoke("sync", "--index-only");
+  assert.equal(listBrownfieldSpecs(root).find((item) => item.path === approved.path).status, "approved-unverified");
   assert.equal(fs.readFileSync(approvedPath, "utf8"), contract);
   assert.equal(checkSpecDrift(root).specifications.find((item) => item.specPath === approved.path).drift_status, "current");
   fs.appendFileSync(requirementPath, "\nA future change proposes rounding; approval is pending.\n");
-  invoke("sync");
+  invoke("sync", "--index-only");
   assert.equal(fs.readFileSync(approvedPath, "utf8"), contract);
   assert.equal(checkSpecDrift(root).specifications.find((item) => item.specPath === approved.path).drift_status, "drifted");
 });
@@ -4905,7 +5167,7 @@ test("CLI supports init, doctor, tools, captured traces, memory, observe, knowle
   assert.ok(JSON.parse(observation).event_count >= 2);
   fs.mkdirSync(path.join(root, "knowledge/sources/technical"), { recursive: true });
   fs.writeFileSync(path.join(root, "knowledge/sources/technical/design.md"), "# Local architecture\nSource traceability matters.\n");
-  execFileSync(process.execPath, [cli, "sync", "--project", root], { encoding: "utf8" });
+  execFileSync(process.execPath, [cli, "sync", "--index-only", "--project", root], { encoding: "utf8" });
   assert.ok(fs.existsSync(path.join(root, ".mcpee/indexes/source-inventory.json")));
   const vectorSearch = execFileSync(process.execPath, [
     cli, "knowledge", "search", "--project", root, "--query", "source traceability", "--mode", "vector", "--json",

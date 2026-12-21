@@ -5,12 +5,20 @@
 - Repository: <https://github.com/Sertxito/mcp-efficiency-engine>
 - npm package: `mcp-efficiency-engine`
 - Commands: `mcpee` and `mcp-efficiency-engine`
-- Current candidate: **0.1.48**, following published **0.1.47**
+- Current candidate: **0.1.49**, following published **0.1.48**
 - Runtime: Node.js **>=24**
 
 Keep the normal pre-1.0 version sequence until stable acceptance is complete.
 Do not label the target architecture fully implemented or promote to 1.0.0
 based only on passing automated tests.
+
+The 0.1.49 patch aligns specification lifecycle, approval, reconciliation and
+recovery across the CLI and MCP workflows; improves task routing and execution
+reporting; prevents stale source evidence from appearing in RAG results; and
+adds explicit memory removal. The npm package includes the approved project
+specifications and their source documents linked from its documentation entry
+point. This remains a pre-1.0 reliability release, not a claim of full
+real-host, Fabric or catalogue-wide acceptance.
 
 The 0.1.48 patch keeps plan-only requests from advancing into downstream tasks.
 Brownfield stops starting units on SDK quota errors, drains already running
@@ -201,8 +209,8 @@ After deployment, verify:
 
 ```sh
 npm view mcp-efficiency-engine version
-npm view mcp-efficiency-engine@0.1.48 bin engines dist.integrity --json
-npx --package=mcp-efficiency-engine@0.1.48 mcpee help
+npm view mcp-efficiency-engine@0.1.49 bin engines dist.integrity --json
+npx --package=mcp-efficiency-engine@0.1.49 mcpee help
 ```
 
 Also check the release workflow and GitHub Pages deployment. A failed

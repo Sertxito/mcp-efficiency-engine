@@ -55,6 +55,8 @@ the detected stack and selection. See
 | `mcpee capabilities install all [--type <type>]` | After maintenance approval, installs all catalog assets, or all assets of one type, plus dependencies. Restores earlier removals in that scope. |
 | `mcpee capabilities remove <id> [--type <type>]` | Removes an asset. It refuses to break another installed capability and keeps shared dependencies. |
 | `mcpee capabilities update [<id>] [--type <type>]` | Refreshes one or all installed assets from the package's current catalog. |
+| `mcpee capabilities merge-preview <path>` | Creates a reviewable merge candidate and current-catalog side file without changing the managed file. |
+| `mcpee capabilities merge-confirm <proposal-id> --confirm-sha256 <digest>` | Applies only the exact reviewed candidate after rechecking the local file, catalog output and baseline; writes and verifies a backup first. |
 
 Types: agents, skills, workflows, patterns, templates, playbooks, technical
 guides, scorecards, evaluation cases and prompt examples. The selection is
@@ -199,8 +201,23 @@ skills, workflows, policies, executable tools, tool capabilities, routing
 rules, source processors, patterns and templates. The catalog lock covers
 canonical catalogs and referenced sources. It renders Copilot profiles, skill
 procedures, workflow contracts, policy guidance and pattern/template indexes.
-Stale generated files are removed only when the manifest and MCPEE ownership
-marker confirm that they are generated.
+The generated-file manifest records a SHA-256 baseline for each rendered file.
+MCPEE updates or removes a file only when its current content still matches
+that baseline. If a managed file was edited, or an older manifest has no
+baseline, MCPEE preserves the local file and reports its path instead of
+overwriting or deleting it. The manifest now retains generated baseline
+snapshots so future conflicts can use a conservative three-way merge. Preview
+one with `mcpee capabilities merge-preview <path>`; review both the candidate
+and `.catalog` side file. Non-overlapping edits are combined in the candidate;
+overlapping edits, or old manifests without a valid baseline, require manual
+resolution. MCPEE never applies the candidate automatically. Remove all
+conflict markers, then confirm the reviewed candidate with its exact SHA-256.
+If you edit a candidate manually, recalculate its digest with
+`Get-FileHash <candidate-path> -Algorithm SHA256` on Windows or
+`sha256sum <candidate-path>` elsewhere.
+Confirmation verifies that the local file, catalog output and baseline have not
+changed, creates a checksum-verified original backup, and records the merged
+file as a local override against the current catalog baseline.
 
 `mcpee update` refreshes project integration files and the rendered catalog from
 the installed MCPEE package after approval. It does not update the npm package

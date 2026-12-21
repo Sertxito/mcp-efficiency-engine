@@ -18,8 +18,8 @@ const UNIT_FILES = 4;
 const CONTEXT_BYTES = 12 * 1024;
 const planningContext = new AsyncLocalStorage();
 
-function withSpecificationScopePlanning(root, callback) {
-  return planningContext.run({ root: path.resolve(root) }, callback);
+function withSpecificationScopePlanning(root, callback, { incremental = false } = {}) {
+  return planningContext.run({ root: path.resolve(root), incremental }, callback);
 }
 
 function planningFingerprint(root, contents) {
@@ -82,6 +82,47 @@ function scopeCoveredByManifest(scope, manifest) {
   });
 }
 
+function sourceCoveredByManifests(source, inventory) {
+  const ranges = [];
+  for (const { manifest } of inventory) {
+    for (const saved of manifest.sources) {
+      if ((saved.original_path || saved.path) !== source.path ||
+          (saved.original_sha256 || saved.sha256) !== source.sha256 || saved.coverage_role === "context") continue;
+      if (!saved.selected_ranges) return true;
+      if (!Array.isArray(saved.selected_ranges) || saved.selected_ranges.some(range =>
+        !Number.isInteger(range.start_line) || !Number.isInteger(range.end_line) ||
+        range.start_line < 1 || range.end_line < range.start_line)) {
+        throw new Error(`Invalid recorded source ranges: ${source.path}`);
+      }
+      ranges.push(...saved.selected_ranges);
+    }
+  }
+  ranges.sort((left, right) => left.start_line - right.start_line || left.end_line - right.end_line);
+  return source.ranges.every(range => {
+    let next = range.start_line;
+    for (const previous of ranges) {
+      if (previous.start_line > next) break;
+      if (previous.end_line >= next) next = previous.end_line + 1;
+      if (next > range.end_line) return true;
+    }
+    return false;
+  });
+}
+
+function sourceHasCurrentCases(manifest, status, source) {
+  if (!status.superseded_cases?.length) return true;
+  const paths = new Set([source.path, source.original_path].filter(Boolean));
+  const coverage = (manifest.coverage || []).filter(item => paths.has(item.path));
+  if (coverage.some(item => item.status !== "covered" || !item.use_cases?.length)) return true;
+  const cases = new Set([
+    ...manifest.cases.filter(item => (item.evidence || []).some(reference => paths.has(reference.path))).map(item => item.id),
+    ...coverage.flatMap(item => item.use_cases),
+  ]);
+  if (!cases.size) return true;
+  const active = new Set(status.case_reviews.filter(item => !item.superseded).map(item => item.id));
+  return [...cases].some(id => active.has(id));
+}
+
 function buildSpecificationScopes(projectRoot) {
   const root = path.resolve(projectRoot);
   const bytes = readProjectFile(root, "knowledge/traceability/source-manifest.json",
@@ -91,9 +132,119 @@ function buildSpecificationScopes(projectRoot) {
   const fingerprint = planningFingerprint(root, bytes);
   if (context.fingerprint !== fingerprint) {
     context.plan = planSpecificationScopes(root, bytes);
+    if (context.incremental) context.plan = planIncrementalScopes(root, context.plan);
     context.fingerprint = fingerprint;
   }
   return structuredClone(context.plan);
+}
+
+function planIncrementalScopes(root, plan) {
+  const { featureDirectories } = require("./storage");
+  const { readFeature, featureStatus } = require("./lifecycle");
+  const discovered = featureDirectories(root).filter(({ directory }) =>
+    fs.existsSync(projectPath(root, `${directory}/manifest.json`)))
+    .map(({ slug }) => readFeature(root, slug));
+  const features = [];
+  for (const feature of discovered) {
+    const status = featureStatus(root, path.posix.basename(feature.directory));
+    if (status.case_reviews.some(item => item.superseded && !item.superseded.current)) {
+      throw new Error(`Specification ${status.id} has stale supersession evidence; reconcile it before incremental authoring.`);
+    }
+    if (status.status !== "unvalidated-manual-draft" && !status.fully_superseded) features.push({ ...feature, status });
+  }
+  const inventory = features.filter(({ manifest }) => !manifest.proposal_lineage)
+    .map(feature => ({ ...feature, manifest: { ...feature.manifest,
+      sources: feature.manifest.sources.filter(source => sourceHasCurrentCases(feature.manifest, feature.status, source)) } }));
+  const verifiedFiles = new Map();
+  const verifiedOwners = new Map();
+  for (const { directory, manifest, status } of features) {
+    if (manifest.index_sha256 &&
+        hash(fs.readFileSync(projectPath(root, manifest.index))) !== manifest.index_sha256 ||
+        manifest.document && manifest.document_sha256 &&
+        hash(fs.readFileSync(projectPath(root, manifest.document))) !== manifest.document_sha256 ||
+        manifest.cases.some(item => hash(fs.readFileSync(projectPath(root, item.path))) !== item.sha256)) {
+      throw new Error(`Specification ${directory} has unvalidated edits; reconcile them before incremental authoring.`);
+    }
+    if (!status.implementation.established ||
+        !status.authoritative && !status.case_reviews.some(item => item.authoritative)) continue;
+    const filename = projectPath(root, `${directory}/verification.json`);
+    const verification = JSON.parse(fs.readFileSync(filename, "utf8"));
+    const activePaths = status.superseded_cases?.length ? new Set(verification.use_cases
+      .filter(item => status.case_reviews.some(current => current.id === item.id && current.authoritative))
+      .flatMap(item => item.paths)) : null;
+    for (const file of verification.files) {
+      if (activePaths && !activePaths.has(file.path)) continue;
+      if (!verifiedFiles.has(file.path)) verifiedFiles.set(file.path, new Set());
+      verifiedFiles.get(file.path).add(file.sha256);
+      if (!verifiedOwners.has(file.path)) verifiedOwners.set(file.path, new Set());
+      verifiedOwners.get(file.path).add(path.posix.basename(directory));
+    }
+  }
+  const removed = [...new Set([...inventory.flatMap(({ manifest }) => manifest.sources
+    .filter(source => source.coverage_role !== "context")
+    .map(source => source.original_path || source.path)), ...verifiedFiles.keys()]
+    .filter(file => !fs.existsSync(projectPath(root, file))))];
+  const scopes = [];
+  for (const scope of plan.scopes) {
+    const changed = scope.sources.filter(source =>
+      !verifiedFiles.get(source.path)?.has(source.sha256) &&
+      !sourceCoveredByManifests(source, inventory));
+    if (!changed.length) continue;
+    const predecessors = [...new Set([
+      ...features.filter(({ manifest, status }) => manifest.sources.some(source =>
+        sourceHasCurrentCases(manifest, status, source) &&
+        changed.some(item => item.path === (source.original_path || source.path) &&
+          ((source.original_sha256 || source.sha256) !== item.sha256 || !source.selected_ranges ||
+            source.selected_ranges.some(previous => item.ranges.some(range =>
+              previous.start_line <= range.end_line && range.start_line <= previous.end_line))))))
+        .map(({ directory }) => path.posix.basename(directory)),
+      ...changed.flatMap(source => [...(verifiedOwners.get(source.path) || [])]),
+    ])].sort();
+    const relatedPaths = new Set([
+      ...features.filter(({ directory }) => predecessors.includes(path.posix.basename(directory)))
+        .flatMap(({ manifest, status }) => manifest.sources.filter(source => sourceHasCurrentCases(manifest, status, source))
+          .map(source => source.original_path || source.path)),
+      ...[...verifiedOwners].filter(([, owners]) => predecessors.some(id => owners.has(id))).map(([file]) => file),
+    ]);
+    const context = [...scope.context_sources];
+    const omitted = [...scope.context_omitted];
+    let contextBytes = context.reduce((total, source) => total + source.bytes, 0);
+    for (const candidate of plan.scopes.flatMap(item => item.sources)) {
+      if (!relatedPaths.has(candidate.path) || !["source-code", "tests", "infrastructure"].includes(candidate.category) ||
+          changed.some(source => source.path === candidate.path) || context.some(source => source.path === candidate.path)) continue;
+      if (context.length >= 3 || contextBytes + candidate.bytes > CONTEXT_BYTES) {
+        if (!omitted.some(item => item.path === candidate.path)) {
+          omitted.push({ path: candidate.path, reason: "related-context-budget; source-retains-its-own-authoring-scope" });
+        }
+        continue;
+      }
+      context.push(candidate);
+      contextBytes += candidate.bytes;
+    }
+    const checksum = hash(JSON.stringify({ version: 2, sources: changed }));
+    const id = `sync-${scope.domain.slice(0, 50)}-${checksum.slice(0, 12)}`;
+    const task = `${scopeTask(id, changed, context)}${predecessors.length
+      ? ` These existing features have related source evidence: ${predecessors.join(", ")}. Propose changes without modifying or replacing their existing specifications.` : ""}`;
+    if (task.length > MAX_TASK) throw new Error(`Incremental specification scope ${id} exceeds the task limit.`);
+    const bytes = changed.reduce((total, source) => total + source.bytes, 0);
+    const sections = changed.reduce((total, source) => total + source.sections, 0);
+    scopes.push({ ...scope, id, sources: changed, source_snapshot_sha256: checksum, task, bytes, sections,
+      context_sources: context, context_omitted: omitted.filter(item => !context.some(source => source.path === item.path)),
+      authoring_bytes: bytes + contextBytes,
+      authoring_sections: sections + context.reduce((total, source) => total + source.sections, 0),
+      source_selections: [...changed.map(source => ({ path: source.path, sha256: source.sha256,
+        role: "primary", ranges: source.ranges })),
+      ...context.map(source => ({ path: source.path, sha256: source.sha256,
+        role: "context", ranges: source.ranges }))],
+      predecessors });
+  }
+  const blocked = [...plan.blocked, ...removed.map(file => ({ path: file, reason: "source-removed",
+    action: "Review the affected specification and propose the removal without inventing behavior." }))];
+  return { ...plan, status: blocked.length ? "blocked" : scopes.length ? "planned" : "empty",
+    scopes, blocked, summary: { ...plan.summary,
+      planned_sources: new Set(scopes.flatMap(scope => scope.sources.map(source => source.path))).size,
+      scopes: scopes.length, blocked_sources: blocked.length },
+    limitations: [...plan.limitations, "Incremental proposals preserve existing specifications and require review."] };
 }
 
 function planSpecificationScopes(root, bytes) {
@@ -259,8 +410,10 @@ function validateSpecificationScopeTask(root, task) {
     unit_version: scope.unit_version, source_selections: scope.source_selections,
     source_paths: [...scope.sources, ...scope.context_sources].map(source => source.path),
     primary_source_paths: scope.sources.map(source => source.path),
-    context_paths: scope.context_sources.map(source => source.path), scope_status: report.status };
+    context_paths: scope.context_sources.map(source => source.path), scope_status: report.status,
+    ...(scope.predecessors ? { predecessors: scope.predecessors } : {}) };
 }
 
 module.exports = { buildSpecificationScopes, validateSpecificationScopeTask, prepareScopeSources, scopeCoveredByManifest,
+  sourceHasCurrentCases,
   withSpecificationScopePlanning };

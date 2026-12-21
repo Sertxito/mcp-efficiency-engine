@@ -181,10 +181,10 @@ test("cross-domain references bind target drift, render navigable evidence and s
   const approved = ratifyBrownfieldSpec(root, { slug: proposal.slug, reviewer: "Fixture", confirmSha256: sha256 });
   assert.ok(approved);
   fs.appendFileSync(sourceFile, "// changed dependency\n");
-  const drift = checkSpecDrift(root).specifications.find((spec) => spec.specification_status === "approved");
+  const drift = checkSpecDrift(root).specifications.find((spec) => spec.specification_status === "approved-unverified");
   assert.ok(drift.changed.includes("src/billing.js"));
   fs.unlinkSync(sourceFile);
-  const missing = checkSpecDrift(root).specifications.find((spec) => spec.specification_status === "approved");
+  const missing = checkSpecDrift(root).specifications.find((spec) => spec.specification_status === "approved-unverified");
   assert.ok(missing.missing.includes("src/billing.js"));
 });
 
@@ -272,7 +272,7 @@ test("domain review covers each source once and extracts cited contract and test
   assert.match(markdown, /disabled-not-run/);
   assert.match(markdown, /denies unauthenticated access/);
   const authEvidence = manifests.find((manifest) => manifest.domain === "auth");
-  assert.equal(authEvidence.format_version, 12);
+  assert.equal(authEvidence.format_version, 13);
   const validation = authEvidence.test_cases.find((item) => item.title === "Password: Required");
   assert.equal(validation.behavior, "observed-declaration");
   assert.equal(validation.automation, "not-assessed");
@@ -478,13 +478,13 @@ test("removing every indexed source clears only active drafts, retaining approve
   fs.writeFileSync(path.join(root, "knowledge/traceability/source-manifest.json"),
     JSON.stringify({ generated_by: "mcpee", sources: [] }));
   assert.deepEqual(discoverBrownfieldSpec(root), { status: "empty", sourceCount: 0 });
-  assert.deepEqual(listBrownfieldSpecs(root).map((item) => item.status), ["approved"]);
+  assert.deepEqual(listBrownfieldSpecs(root).map((item) => item.status), ["approved-unverified"]);
   assert.ok(listBrownfieldSpecs(root, { includeArchived: true }).some((item) => item.status === "proposed"));
   assert.equal(fs.readFileSync(approvedPath, "utf8"), contract);
   assert.ok(fs.existsSync(path.join(root, proposal.specPath)));
   const drift = checkSpecDrift(root);
   assert.equal(drift.drifted, 1);
-  assert.equal(drift.specifications[0].specification_status, "approved");
+  assert.equal(drift.specifications[0].specification_status, "approved-unverified");
   assert.deepEqual(drift.specifications[0].missing, ["src/billing.js", "tests/billing.test.js"]);
 });
 
@@ -535,12 +535,12 @@ test("discovery preserves edited drafts and approved specs and refuses an edited
   }), /snapshot reference changed/);
 });
 
-test("approval wording format changes create a new inventory without overwriting version 11 proposals", () => {
+for (const version of [11, 12]) test(`approval wording changes preserve version ${version} inventories`, () => {
   const { root } = makeProject();
   const current = discoverBrownfieldSpec(root);
   const evidence = JSON.parse(fs.readFileSync(path.join(root, current.evidencePath), "utf8"));
   const legacySnapshot = crypto.createHash("sha256").update(JSON.stringify({
-    schema_version: 2, format_version: 11, workspacePath: evidence.workspace_path,
+    schema_version: 2, format_version: version, workspacePath: evidence.workspace_path,
     domain: evidence.domain, part: evidence.part, parts: evidence.parts,
     sources: evidence.sources, cases: evidence.test_cases,
   })).digest("hex");
@@ -549,9 +549,11 @@ test("approval wording format changes create a new inventory without overwriting
   const legacyEvidencePath = current.evidencePath.replace(current.slug, legacySlug);
   const legacyContent = fs.readFileSync(path.join(root, current.specPath), "utf8")
     .replaceAll(current.slug, legacySlug).replaceAll(evidence.snapshot_sha256, legacySnapshot)
-    .replace("Only explicit specification approval establishes the source of truth; passing implementation checks does not approve requirements.",
-      "Only explicit approval or implemented-and-verified behavior establishes the source of truth.");
-  const legacyEvidence = { ...evidence, format_version: 11, slug: legacySlug,
+    .replace("An approved proposal becomes a source of truth only after implementation verification; passing checks does not approve requirements.",
+      version === 12
+        ? "Only explicit specification approval establishes the source of truth; passing implementation checks does not approve requirements."
+        : "Only explicit approval or implemented-and-verified behavior establishes the source of truth.");
+  const legacyEvidence = { ...evidence, format_version: version, slug: legacySlug,
     snapshot_sha256: legacySnapshot, proposal_sha256: crypto.createHash("sha256").update(legacyContent).digest("hex") };
   fs.writeFileSync(path.join(root, legacyPath), legacyContent);
   fs.writeFileSync(path.join(root, legacyEvidencePath), JSON.stringify(legacyEvidence));
@@ -606,42 +608,35 @@ test("commented test and validation declarations are not promoted to observed ev
   assert.deepEqual(evidence.sources.flatMap((source) => source.facts).map((item) => item.field), ["Email"]);
 });
 
-test("approved content is included with hash checks for grounded, packed and no-grounding contexts", () => {
+test("legacy approval is not accepted as verified specification context", () => {
   const { root } = makeProject();
   const proposal = discoverBrownfieldSpec(root);
-  const approved = ratifyBrownfieldSpec(root, {
+  ratifyBrownfieldSpec(root, {
     slug: proposal.slug, reviewer: "Owner", confirmSha256: completeProposal(root, proposal),
   });
-  const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved");
+  const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved-unverified");
   const plan = { approved_specs: [spec] };
   for (const base of [
     null,
     { kind: "grounded", content: "grounded evidence", files: ["src/billing.js"], retrieval: "lexical" },
     { content: "packed evidence", files: ["src/billing.js"] },
   ]) {
-    const prepared = prepareApprovedSpecContext(root, plan, base);
-    assert.match(prepared.content, /Preserve the invoice amount confirmed by the owner/);
-    assert.ok(prepared.files.includes(spec.path));
-    assert.ok(prepared.byteLength === Buffer.byteLength(prepared.content));
-    if (base) assert.ok(prepared.content.includes(base.content));
+    assert.throws(() => prepareApprovedSpecContext(root, plan, base), /no implementation verification/);
   }
-  fs.appendFileSync(path.join(root, approved.specPath), "\nChanged after routing\n");
-  assert.throws(() => prepareApprovedSpecContext(root, plan), /changed after routing/);
   assert.throws(() => prepareApprovedSpecContext(root, {
     approved_specs: [{ path: "../outside.md", sha256: "0".repeat(64) }],
   }), /invalid path/);
 });
 
-test("executor receives actual approved content and refuses path-only or stale approvals before starting SDK", async () => {
+test("executor refuses an unverified legacy approval before starting SDK", async () => {
     const { root } = makeProject();
     const proposal = discoverBrownfieldSpec(root);
     ratifyBrownfieldSpec(root, {
       slug: proposal.slug, reviewer: "Owner", confirmSha256: completeProposal(root, proposal),
     });
-    const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved");
+    const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved-unverified");
     const plan = { workflow: { id: "review" }, agent: { id: "reviewer" }, approved_specs: [spec] };
     let starts = 0;
-    let prompt = "";
     const client = {
       async start() { starts += 1; },
       async stop() {},
@@ -649,7 +644,6 @@ test("executor receives actual approved content and refuses path-only or stale a
         return {
           sessionId: "20000000-0000-4000-8000-000000000001",
           async sendAndWait(message) {
-            prompt = message.prompt;
             return { data: { content: "Read the approved contract." } };
           },
           async disconnect() {},
@@ -658,21 +652,8 @@ test("executor receives actual approved content and refuses path-only or stale a
     };
     await assert.rejects(runCopilotTask(root, "Review the invoice contract", plan, {
       approved: true, clientFactory: () => client,
-    }), /must be prepared/);
+    }), /no implementation verification/);
     assert.equal(starts, 0);
-    const contextPackage = prepareApprovedSpecContext(root, plan);
-    const result = await runCopilotTask(root, "Review the invoice contract", plan, {
-      approved: true, contextPackage, clientFactory: () => client,
-    });
-    assert.match(prompt, /Preserve the invoice amount confirmed by the owner/);
-    assert.match(prompt, /Source drift: current/);
-    assert.match(prompt, /normative source/);
-    assert.equal(result.content, "Read the approved contract.");
-    fs.appendFileSync(path.join(root, spec.path), "\nChanged before execution\n");
-    await assert.rejects(runCopilotTask(root, "Review the invoice contract", plan, {
-      approved: true, contextPackage, clientFactory: () => client,
-    }), /changed after routing/);
-    assert.equal(starts, 1);
   });
 
   test("a new snapshot archives drafts from default list without deleting them or approved contracts", () => {
@@ -688,33 +669,26 @@ test("executor receives actual approved content and refuses path-only or stale a
     assert.equal(discoverBrownfieldSpec(root).status, "preserved");
   });
 
-  test("specification context admits complete contracts up to 512 KiB and rejects larger content", () => {
+  test("large unverified legacy approvals are not accepted as specification context", () => {
     const { root } = makeProject();
     const proposal = discoverBrownfieldSpec(root);
     const reviewed = completeProposal(root, proposal);
     ratifyBrownfieldSpec(root, { slug: proposal.slug, reviewer: "Owner", confirmSha256: reviewed });
-    const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved");
+    const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved-unverified");
     fs.appendFileSync(path.join(root, spec.path), "x".repeat(200 * 1024));
     spec.sha256 = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, spec.path))).digest("hex");
-    const context = prepareApprovedSpecContext(root, { approved_specs: [spec] });
-    assert.ok(context.byteLength > 128 * 1024);
-    assert.ok(context.byteLength < 512 * 1024);
-    assert.ok(context.content.includes("x".repeat(200 * 1024)));
-
-    fs.appendFileSync(path.join(root, spec.path), "y".repeat(513 * 1024));
-    spec.sha256 = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, spec.path))).digest("hex");
-    assert.throws(() => prepareApprovedSpecContext(root, { approved_specs: [spec] }), /exceeds 524288 bytes/);
+    assert.throws(() => prepareApprovedSpecContext(root, { approved_specs: [spec] }), /no implementation verification/);
   });
 
-  test("specification context counts appended evidence in the final transfer limit", () => {
+  test("unverified legacy approvals cannot be added to existing context", () => {
     const { root } = makeProject();
     const proposal = discoverBrownfieldSpec(root);
     const reviewed = completeProposal(root, proposal);
     ratifyBrownfieldSpec(root, { slug: proposal.slug, reviewer: "Owner", confirmSha256: reviewed });
-    const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved");
+    const spec = listBrownfieldSpecs(root).find((item) => item.status === "approved-unverified");
     const context = { content: "x".repeat(512 * 1024) };
     assert.throws(() => prepareApprovedSpecContext(root, { approved_specs: [spec] }, context),
-      /exceeds 524288 bytes/);
+      /no implementation verification/);
   });
 
   test("review navigation refuses to overwrite user-owned state", () => {
@@ -757,7 +731,7 @@ test("legacy extraction inventories migrate with usable exact case catalogs and 
   relocateDocuments(root, "docs/specifications/approved", "specs/approved", { rewriteJson: true });
   migrateDrafts(root);
   assert.equal(fs.existsSync(path.join(root, "specs/approved")), false);
-  assert.equal(listBrownfieldSpecs(root).find(item => item.status === "approved").slug, proposal.slug);
+  assert.equal(listBrownfieldSpecs(root).find(item => item.status === "approved-unverified").slug, proposal.slug);
   assert.match(fs.readFileSync(path.join(root, "docs/specifications/README.md"), "utf8"), /Previously ratified contracts/);
 });
 
@@ -805,6 +779,8 @@ test("ratification requires completed behavior, exact reviewed hash, and current
   const approvedSpec = fs.readFileSync(path.join(root, approved.specPath), "utf8");
   const approvedEvidence = JSON.parse(fs.readFileSync(path.join(root, approved.evidencePath), "utf8"));
   assert.equal(approved.status, "approved");
+  assert.equal(approved.authoritative, false);
+  assert.equal(approved.implementation_verified, false);
   assert.match(approvedSpec, /\*\*Status:\*\* approved/);
   assert.match(approvedSpec, /Invoices must include the customer-approved total/);
   assert.equal(approvedEvidence.approval.reviewer, "Product owner");
@@ -907,5 +883,5 @@ test("specs CLI discovers and lists proposals as JSON", () => {
   ], { encoding: "utf8", timeout: 30_000 });
   assert.equal(ratified.status, 0, ratified.stderr);
   assert.match(ratified.stdout, /Specification ratified by Owner/);
-  assert.equal(listBrownfieldSpecs(root).filter((spec) => spec.status === "approved").length, 1);
+  assert.equal(listBrownfieldSpecs(root).filter((spec) => spec.status === "approved-unverified").length, 1);
 });

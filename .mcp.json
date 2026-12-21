@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "mcpee": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "./.mcpee/runtime/mcp-server.cjs"
+      ]
+    },
+    "mcpee-codegraph": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "./.mcpee/tools/npm/node_modules/@colbymchenry/codegraph/npm-shim.js",
+        "serve",
+        "--mcp",
+        "--path",
+        ".",
+        "--no-watch"
+      ],
+      "env": {
+        "CODEGRAPH_NO_DOWNLOAD": "1",
+        "CODEGRAPH_NO_UPDATE_CHECK": "1",
+        "DO_NOT_TRACK": "1",
+        "CODEGRAPH_DIR": ".codegraph"
+      }
+    }
+  }
+}

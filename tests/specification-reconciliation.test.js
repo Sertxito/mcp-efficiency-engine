@@ -79,7 +79,7 @@ test("reconciliation persists a source-bound case matrix and flags candidates wi
   assert.equal(report.summary.structurally_validated, 2);
   assert.equal(report.summary.cases, 2);
   assert.deepEqual(report.scope_matrix.map(scope => scope.cases[0].case_file),
-    ["docs/specifications/reviewed/order/order-request.md", "docs/specifications/reviewed/payment/payment-request.md"]);
+    ["docs/specifications/proposed/P01 - order-request.md", "docs/specifications/proposed/P02 - payment-request.md"]);
   assert.equal(report.summary.duplicate_candidates, 1);
   assert.equal(report.summary.cross_scope_source_dependencies, 1);
   assert.equal(report.review_gates.owner_review_required, true);
@@ -111,13 +111,49 @@ test("reconciliation resolves source-bound descriptive names without scope metad
   publishFunctionalSpec(root, JSON.stringify(document), [source], { automatic: true });
   const report = buildSpecificationReconciliation(root);
   assert.equal(report.summary.structurally_validated, 1);
-  assert.equal(report.scope_matrix[0].manifest_path, `docs/specifications/reviewed/${scope.domain}/manifest.json`);
+  assert.equal(report.scope_matrix[0].manifest_path, `docs/specifications/proposed/${scope.domain}/manifest.json`);
   document.slug = `${scope.domain}-revision`;
   publishFunctionalSpec(root, JSON.stringify(document), [source], { automatic: true });
   const ambiguous = buildSpecificationReconciliation(root);
   assert.equal(ambiguous.status, "blocked");
   assert.equal(ambiguous.scope_matrix[0].status, "ambiguous-specification");
   assert.equal(ambiguous.scope_matrix[0].issues[0].type, "multiple-specifications-for-scope");
+});
+
+test("reconciliation exposes predecessor cases and removed source impacts without changing specifications", t => {
+  const root = fixture(t);
+  const scope = buildSpecificationScopes(root).scopes.find(item => item.domain === "order");
+  const source = prepareFunctionalSources(root, scope.sources.map(item => item.path))[0];
+  const original = documentFor(scope, { ...source, root });
+  publishFunctionalSpec(root, JSON.stringify(original), [source], { automatic: true });
+  const successor = { ...original, slug: "order-revision" };
+  publishFunctionalSpec(root, JSON.stringify(successor), [source], {
+    automatic: true, authoringScope: { id: "sync-order", predecessors: ["order", "missing-order"] },
+  });
+  const before = fs.readFileSync(path.join(root, "docs/specifications/proposed/order/specification.json"));
+  const report = buildSpecificationReconciliation(root);
+  const pair = report.predecessor_changes.find(item => item.predecessor.feature === "order");
+  assert.equal(pair.successor.feature, "order-revision");
+  assert.equal(pair.predecessor.cases[0].proposal_id, "P01");
+  assert.match(pair.predecessor.cases[0].sha256, /^[a-f0-9]{64}$/);
+  assert.equal(report.predecessor_changes.find(item => item.predecessor.feature === "missing-order").predecessor.missing, true);
+  assert.equal(report.status, "blocked");
+
+  fs.unlinkSync(path.join(root, source.path));
+  syncProject(root, { generateDocumentation: false, tools: [], graphify: { installed: false } });
+  const deleted = buildSpecificationReconciliation(root);
+  const impact = deleted.removed_sources.find(item => item.path === source.path);
+  assert.deepEqual(impact.specifications.map(item => item.feature).sort(), ["order", "order-revision"]);
+  assert.match(impact.disposition, /does not imply requirement removal/);
+  assert.equal(deleted.status, "blocked");
+  assert.deepEqual(fs.readFileSync(path.join(root, "docs/specifications/proposed/order/specification.json")), before);
+  const command = spawnSync(process.execPath, [
+    path.resolve(__dirname, "../packages/cli/bin/mcpee.js"),
+    "specs", "reconcile", "--project", root,
+  ], { encoding: "utf8", timeout: 30000 });
+  assert.equal(command.status, 2, command.stderr);
+  assert.match(command.stdout, /REVIEW order-revision -> order/);
+  assert.match(command.stdout, /BLOCKED removed source src\/modules\/orders\/index\.js/);
 });
 
 test("a legacy whole-source proposal covers multiple units without duplicating cases or decisions", t => {

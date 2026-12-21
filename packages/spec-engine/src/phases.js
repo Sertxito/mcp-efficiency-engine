@@ -57,8 +57,11 @@ function isSpecificationBundlePath(file, slug) {
 
 function validatePhase(root, slug, stage, response) {
   if (!["plan", "tasks"].includes(stage)) throw new Error(`Unsupported authoring phase: ${stage}`);
-  const document = (stage === "plan" ? planSchema : tasksSchema).parse(JSON.parse(response));
   const status = featureStatus(root, slug);
+  assertPhaseCanBeAuthored(status, stage);
+  const document = (stage === "plan" ? planSchema : tasksSchema).parse(JSON.parse(response));
+  if (status.superseded) throw new Error("A superseded specification is historical; use its current successor.");
+  if (status.superseded_cases?.length) throw new Error("This feature contains historical cases; select a current atomic case workspace for planning.");
   if (stage === "tasks" && !status.specification_approved) {
     throw new Error("Explicit specification approval is required before generating tasks; approve the current specification individually or as a batch.");
   }
@@ -67,6 +70,9 @@ function validatePhase(root, slug, stage, response) {
     throw new Error("Phase references an unvalidated or changed specification; route against the current canonical digest.");
   }
   const { manifest, directory } = readFeature(root, slug);
+  for (const dependency of manifest.cases.flatMap(item => item.external_dependencies || [])) {
+    require("./supersession").resolveDependency(root, dependency);
+  }
   const cases = new Set(manifest.cases.map(item => item.id));
   const entries = stage === "plan" ? document.design : document.tasks;
   const covered = new Set();
@@ -136,7 +142,11 @@ function validatePhase(root, slug, stage, response) {
       for (const id of task.use_cases) upstreamCases.add(id);
       for (const id of task.use_cases) {
         for (const dependency of manifest.cases.find(item => item.id === id).dependencies) {
-          if (!upstreamCases.has(dependency)) {
+          const previous = status.case_reviews.find(item => item.id === dependency);
+          if (previous?.superseded && !previous.superseded.current) {
+            throw new Error(`Supersession evidence for prerequisite ${dependency} is stale.`);
+          }
+          if (!upstreamCases.has(dependency) && !previous?.superseded?.current) {
             throw new Error(`Task ${task.id} must include or depend on work for prerequisite ${dependency}. ` +
               "Only implementation tasks satisfy functional prerequisites. Mark documentation-only work with kind documentation; " +
               "keep its use_cases as traceability and model its actual depends_on separately. Do not add dependencies that create a cycle.");
@@ -148,9 +158,25 @@ function validatePhase(root, slug, stage, response) {
   return document;
 }
 
-function renderPhase(stage, document, cases = []) {
-  const link = id => `[${id}](${path.posix.basename(cases.find(item => item.id === id)?.path || `${id}.md`)})`;
+function assertPhaseCanBeAuthored(status, stage) {
+  if (status.pending_decisions || status.unreconciled_decisions) {
+    throw new Error(`Cannot author ${stage}: ${status.pending_decisions} pending and ${status.unreconciled_decisions} unreconciled owner decisions block this phase. No ${stage} draft was generated.`);
+  }
+  if (stage === "tasks" && status.blocked_phase === "plan") {
+    throw new Error("Cannot author tasks: the plan is blocked by clarification. No task draft was generated; resolve the plan's open questions or approval gates first.");
+  }
+}
+
+function renderPhase(stage, document, cases = [], directory = null) {
+  const link = id => {
+    const file = cases.find(item => item.id === id)?.path;
+    const relative = file && directory ? path.posix.relative(directory, file) : path.posix.basename(file || `${id}.md`);
+    return `[${id}](${relative.split("/").map(encodeURIComponent).join("/")})`;
+  };
   const orderedTasks = [];
+  const specification = directory?.includes("/.atomic/") && cases.length === 1
+    ? path.posix.relative(directory, cases[0].path).split("/").map(encodeURIComponent).join("/")
+    : "spec.md";
   if (stage === "tasks") {
     const added = new Set();
     const append = task => {
@@ -162,7 +188,7 @@ function renderPhase(stage, document, cases = []) {
     for (const task of document.tasks) append(task);
   }
   return [
-    `# ${document.title}`, "", "[Canonical specification](spec.md)",
+    `# ${document.title}`, "", `[Canonical specification](${specification})`,
     ...(stage === "tasks" ? ["[Validated technical plan](plan.md)"] : []),
     "", "Validation authorizes phase progression, not product acceptance or execution of risky commands.", "",
     ...(stage === "plan" ? [
@@ -183,6 +209,7 @@ function renderPhase(stage, document, cases = []) {
 
 function phasePrompt(root, slug, stage) {
   const status = featureStatus(root, slug);
+  assertPhaseCanBeAuthored(status, stage);
   const { directory, manifest } = readFeature(root, slug);
   const canonicalPaths = [
     `${directory}/manifest.json`,
@@ -206,6 +233,7 @@ function phasePrompt(root, slug, stage) {
   return [
     `Author only the ${stage} phase for ${directory}/. Return one JSON object; MCPEE renders the canonical Markdown and manifest. Do not write files, implement code, execute commands or approve risky actions.`,
     `For reading the specification, use these current canonical artifact paths from manifest.json: ${canonicalPaths.join(", ")}. Prior conversation references and paths embedded in historical snapshots are archival; do not use them to locate active artifacts. Design and implementation task paths must name concrete product files to implement, not merely specification references; never treat the approved specification as an implementation target.`,
+    "All product paths must be project-relative and use forward slashes; never return absolute paths, drive letters or backslashes. Use the current canonical artifacts and digest in the live workspace, not stale report snapshots. Do not invent a digest mismatch or state discrepancy; if the current sources truly conflict, quote the exact conflicting artifacts in one precise open question.",
     "Read every canonical use case and decisions.md. For tasks, read plan.md and plan.json. Account for every use case, keep exact current digests, concrete paths and checks, and acyclic dependencies. Commands are proposed verification, not evidence they ran. Do not invent answers to contradictory requirements; record open_questions. Only an actual risky action proposed by this plan may set requires_approval true, with a matching approval_action. Missing visual/runtime acceptance or a disclaimer that local tests are not production acceptance is not a human approval gate.",
     "Classify each plan check with kind automated or manual. Manual checks describe the human review and expected evidence; do not disguise them as executable commands. Automated checks must name the actual command, not an undefined runner.",
     "Use open_questions only for specific unresolved decisions that must be answered before this phase can advance. A reminder that an already deferred decision or its operational data remains pending for a later phase is not an open question for this phase. Preserve that constraint in relevant design or task descriptions; never silently resolve, discard or reclassify the recorded decision. If it is genuinely required for this phase, state the specific blocking question instead.",
@@ -217,18 +245,24 @@ function phasePrompt(root, slug, stage) {
   ].join("\n\n");
 }
 
-function phaseMarkdownMatches(stage, document, markdown, cases = []) {
+function phaseMarkdownMatches(stage, document, markdown, cases = [], directory = null) {
   const actual = markdown.replace(/\r\n/g, "\n").trimEnd();
-  return renderPhase(stage, document, cases).trimEnd() === actual ||
+  return renderPhase(stage, document, cases, directory).trimEnd() === actual ||
     renderPhase(stage, document).trimEnd() === actual;
 }
 
 function prepareImplementationValidation(root, slug, options = {}) {
   const status = featureStatus(root, slug);
-  if (status.drift.length || !status.specification_approved || !status.reviews.tasks.approved) {
+  if (status.superseded_cases?.length || status.drift.length || !status.specification_approved || !status.reviews.tasks.approved) {
     throw new Error("Implementation validation requires current validated specification, plan and tasks.");
   }
-  const { directory } = readFeature(root, slug);
+  const { directory, manifest } = readFeature(root, slug);
+  for (const dependency of manifest.cases.flatMap(item => item.external_dependencies || [])) {
+    const { status: prerequisite } = require("./supersession").resolveDependency(root, dependency);
+    if (!prerequisite.implementation_verified) {
+      throw new Error(`Implement and verify external prerequisite ${dependency.feature}/${dependency.case_id} first.`);
+    }
+  }
   const plan = validatePhase(root, slug, "plan", fs.readFileSync(projectPath(root, `${directory}/plan.json`), "utf8"));
   const tasks = validatePhase(root, slug, "tasks", fs.readFileSync(projectPath(root, `${directory}/tasks.json`), "utf8"));
   const plannedPaths = new Set(tasks.tasks.flatMap(task => task.paths));
@@ -322,7 +356,7 @@ function prepareImplementationValidation(root, slug, options = {}) {
     ...(explicitWorkflow ? { explicit_workflow: workflowPath,
       workflow_sha256: crypto.createHash("sha256").update(workflowContents).digest("hex") } : {}),
     spec: { workflow_id: workflowId, task: `Verify canonical implementation checks for ${slug}`,
-      evidence: [...new Set([`${directory}/spec.md`, `${directory}/plan.json`, `${directory}/tasks.json`,
+      evidence: [...new Set([manifest.index, `${directory}/plan.json`, `${directory}/tasks.json`,
         ...evidencePaths, ...(explicitWorkflow ? [workflowPath] : [])])], steps },
   };
   if (!options.skipManualReviews && pending.some(check => check.kind === "manual")) {
@@ -343,7 +377,7 @@ function preparePhasePublication(root, slug, stage, response) {
   const document = validatePhase(root, slug, stage, response);
   const { directory, lifecycle } = readFeature(root, slug);
   const outputs = [{ path: `${directory}/${stage}.json`, content: `${JSON.stringify(document, null, 2)}\n` },
-    { path: `${directory}/${stage}.md`, content: renderPhase(stage, document, readFeature(root, slug).manifest.cases) }];
+    { path: `${directory}/${stage}.md`, content: renderPhase(stage, document, readFeature(root, slug).manifest.cases, directory) }];
   const existing = outputs.filter(file => fs.existsSync(projectPath(root, file.path)))
     .map(file => ({ path: file.path, content: fs.readFileSync(projectPath(root, file.path), "utf8") }));
   const changed = existing.some(file => file.content !== outputs.find(output => output.path === file.path).content);
@@ -359,15 +393,15 @@ function preparePhasePublication(root, slug, stage, response) {
   return { directory, outputs, existing, revision };
 }
 
-async function publishPhaseWithApproval(root, slug, stage, response, approveRevision) {
+async function publishPhaseWithApproval(root, slug, stage, response, approveRevision, options = {}) {
   const { revision } = preparePhasePublication(root, slug, stage, response);
   if (revision && (typeof approveRevision !== "function" || !await approveRevision(revision))) {
     throw new Error(`Phase revision was not approved; existing ${stage} files were preserved. Recover the saved candidate after reviewing the revision.`);
   }
-  return publishPhase(root, slug, stage, response, { confirmSha256: revision?.sha256 });
+  return publishPhase(root, slug, stage, response, { ...options, confirmSha256: revision?.sha256 });
 }
 
-function publishPhase(root, slug, stage, response, { confirmSha256 } = {}) {
+function publishPhase(root, slug, stage, response, { confirmSha256, requireHumanReview = false } = {}) {
   const { directory, outputs, existing, revision } = preparePhasePublication(root, slug, stage, response);
   if (revision && confirmSha256 !== revision.sha256) {
     throw new Error(`Phase conflict: ${stage} already contains different work; review the revision and confirm SHA-256 ${revision.sha256} before replacement.`);
@@ -411,6 +445,14 @@ function publishPhase(root, slug, stage, response, { confirmSha256 } = {}) {
         replaced.push(file);
       }
     }
+    if (requireHumanReview && !featureStatus(root, slug).reviews[stage].approved) {
+      const lifecyclePath = `${directory}/lifecycle.json`;
+      const previous = fs.readFileSync(projectPath(root, lifecyclePath), "utf8");
+      const lifecycle = JSON.parse(previous);
+      lifecycle.review_required = { ...lifecycle.review_required, [stage]: true };
+      replace({ path: lifecyclePath, content: `${JSON.stringify(lifecycle, null, 2)}\n` });
+      replaced.push({ path: lifecyclePath, content: previous });
+    }
   } catch (error) {
     try {
       for (const file of replaced.reverse()) replace(file);
@@ -422,6 +464,9 @@ function publishPhase(root, slug, stage, response, { confirmSha256 } = {}) {
     throw error;
   }
   const status = require("./lifecycle").advanceValidatedStages(root, slug, { through: stage });
+  if (!status.reviews[stage].approved) {
+    require("./lifecycle").refreshCanonicalRetrieval(root);
+  }
   return { paths: [...outputs.map(file => file.path), ...(revision?.invalidated_paths || []),
     ...(revisionPath ? [revisionPath] : [])], status, ...(revisionPath ? { revision: revisionPath } : {}) };
 }

@@ -10,6 +10,7 @@ const { spawnSync } = require("node:child_process");
 const { buildWorkflowHealth } = require("../packages/asset-audit/src/workflow-health");
 const { recordEvent } = require("../packages/core/src/telemetry");
 const { RUN_STAGES } = require("../packages/execution-engine/src/run-report");
+const { readCatalog } = require("../packages/copilot-renderer/src/render");
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-workflow-health-"));
@@ -115,15 +116,17 @@ test("workflow health rejects malformed reports and linked evidence rather than 
   assert.throws(() => buildWorkflowHealth(f.root, f.catalog), /symbolic|symlink/i);
 });
 
-test("workflow catalogue CLI exposes all 31 workflows without invoking a model or claiming acceptance", t => {
+test("workflow catalogue CLI exposes every workflow without invoking a model or claiming acceptance", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-workflow-cli-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const result = spawnSync(process.execPath, [path.resolve(__dirname, "../packages/cli/bin/mcpee.js"),
     "evaluate", "--suite", "workflow-catalog", "--project", root, "--json"], { encoding: "utf8", timeout: 30000 });
   assert.equal(result.status, 2, result.stderr);
   const report = JSON.parse(result.stdout);
-  assert.equal(report.summary.workflows, 31);
-  assert.equal(report.summary.not_run, 31);
+  const ids = readCatalog().catalog.workflows.map(workflow => workflow.id).sort();
+  assert.deepEqual(report.workflows.map(workflow => workflow.id).sort(), ids);
+  assert.equal(report.summary.workflows, ids.length);
+  assert.equal(report.summary.not_run, ids.length);
   assert.equal(report.summary.certified, 0);
   assert.deepEqual(fs.readdirSync(root), []);
 });

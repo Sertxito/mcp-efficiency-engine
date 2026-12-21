@@ -31,6 +31,12 @@ ordinary Copilot Chat through MCPEE. No VSIX and no `@mcpee` invocation are
 needed. VS Code starts the MCP server automatically when Chat needs its tools
 and may ask once to trust the workspace or start the server.
 
+`mcpee_run` uses grounded retrieval by default. For a bounded request where
+additional grounded search is unnecessary or too expensive, set
+`context_mode: "packed"` to package the router-selected local sources instead.
+This skips the additional grounded search; existing calls keep the grounded
+default.
+
 Calling `mcpee_run` authorizes the task's selected project context to the
 authenticated GitHub Copilot runtime and ordinary post-task local index sync.
 MCPEE does not ask again for these internal steps. Its generated hook also
@@ -38,23 +44,43 @@ allows the exact task, status and cancellation tools without repeated prompts;
 polling an existing run never starts another execution or requests approval.
 This is not a blanket grant to the nested agent. Actions outside task-scoped
 local edits still use MCP elicitation and fail closed if the host cannot show
-the approval UI. Decline and cancel remain denials.
+the approval UI. Decline denies the action; cancellation or closing the request
+is reported separately as no decision, without authorizing the action.
 
-VS Code shows an MCP elicitation inside the chat only while a tool call of the
-same server is open; otherwise it falls back to an easily missed notification.
+In the VS Code Agent Host, Autopilot mode cancels MCP elicitation forms
+without presenting an approval. This is host behavior, not an approval or a
+rejection by the user. For actions needing MCP approval, use an interactive
+session instead; do not retry an uncertain action without checking its outcome.
+This behavior is present in the Agent Host sources for
+[VS Code 1.148](https://github.com/microsoft/vscode/blob/661626d0e72f97806550790a98fb87116c9db825/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L10948-L10952)
+and [1.149](https://github.com/microsoft/vscode/blob/fd90a6deb021003d28f232fd2199a70348aa3d28/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L11299-L11303);
+other versions and hosts may differ.
+
+VS Code can show an MCP elicitation inside chat when a tool call of the same
+server is open and it has a compatible chat context; otherwise it falls back
+to an easily missed notification.
 MCPEE therefore sends an approval only while an `mcpee_run` or
 `mcpee_run_status` call is open (waiting up to 60 seconds for the next status
-poll, then sending it anyway), links it to that call, and keeps the call open
-until the decision instead of returning `running`. A `running` response with a
-pending approval has `poll_after_ms: 0`. `mcp.approval.requested` records
-`host_tool_call_open`.
+poll, then failing closed if no call opens), links it to that call, and keeps
+the call open until the decision instead of returning `running`. The approval
+requires an explicit approve/deny choice bound to the displayed action, including
+when VS Code falls back to a notification. A `running`
+response with a pending approval has `poll_after_ms: 0`.
+`mcp.approval.requested` records `host_tool_call_open`.
+An open tool call alone does not prove that the host displayed the request.
+If the approval is not visible, do not interpret a missing response as a user
+decision; stop and report the channel failure instead of retrying risky actions.
 
 Run status persists execution activity (`starting`, `thinking`, `tool-running`,
 `tool-completed`, `tool-failed`) and approval activity (`waiting-approval`,
-`approval-approved`, `approval-denied`, `approval-error`) with timestamps.
+`approval-approved`, `approval-denied`, `approval-no-decision`,
+`approval-error`) with timestamps. Post-change indexing and validation have
+their own progress stages; their elapsed times are recorded separately as
+`copilot.post_change_index.completed` and `copilot.post_change_checks.completed`.
 An idle progress timestamp is not proof of a hung process. Approval requests
-may wait up to ten minutes; request, result and channel errors are traced
-separately. A channel error or timeout aborts the current SDK execution without
+may wait up to ten minutes, but a host can impose a shorter tool-call timeout;
+request, result and channel errors are traced separately. A channel error or
+timeout aborts the current SDK execution without
 retrying it. SDK `policy-approved` hook permissions only delegate to MCPEE's
 action hook; they do not mean the underlying command was authorized or passed.
 MCP connection state `Running` is distinct from the task's persisted result.
@@ -86,6 +112,22 @@ The MCPEE server uses the package location recorded by `mcpee init`; it does
 not download or install packages when Chat starts. The internal Copilot
 executor uses built-in tools after routing; the instruction to invoke
 `mcpee_run` applies only to the outer chat, not recursively to that executor.
+
+If `mcpee_run` is unavailable, identify the affected project and report the
+observed error. Local Git inventory remains available through
+`mcpee repo-status --project <project-root>`. For delegated work, the user can
+run the following in an interactive terminal when the local CLI is available:
+
+```powershell
+mcpee run --task "<original request and constraints>" --project "<project-root>"
+```
+
+This is a new invocation: do not retry an execution that may still be running
+or repeat uncertain external effects without inspection. The CLI retains
+routing, specification gates and action approvals and asks for its own context
+transfer approval. Quote arguments safely for the terminal and do not put
+secrets in the command. If the CLI or approval channel is unavailable, report
+the actual blocker instead of bypassing controls or claiming the task ran.
 
 ## From the terminal
 
@@ -136,15 +178,19 @@ Execution options:
 An interrupted run prints its SDK session UUID. Recovery is an explicit new
 command, not automatic: repeat the exact original `--task` and the same model
 and context options. MCPEE re-routes and re-authorizes context transfer, then
-checks the task, selected route and model against the local journal before
-calling `resumeSession`. Structured authoring resumes (specification, plan,
-tasks) also require the complete prompt/context fingerprint, because the
-structured contract is resent. Other resumes send only the original task and
-last failure to the existing session; the regenerated context normally differs
-after a partial run (for example, the graph now includes the files the session
-wrote), so the drift is recorded as `copilot.session.resume.context_drift`
-instead of blocking. A task, route or model mismatch, a live
-owner, a completed session, or an active recovery lock stops the operation.
+checks the task, current workflow and agent route, and current model against the
+local journal before calling `resumeSession`. Structured specification
+authoring rebuilds its selected `specificationSources`; the exact prompt
+fingerprint, including source paths and content, must match because the
+structured contract is resent. Plan and task authoring likewise require their
+current structured prompt fingerprint. Other resumes send only the original
+task and last failure to the existing session; the regenerated context normally
+differs after a partial run (for example, the graph now includes the files the
+session wrote), so the drift is recorded as `copilot.session.resume.context_drift`
+instead of blocking. A task, route, model or required-context mismatch, a live
+owner, a completed session, or a recovery lock stops the operation. A lock
+whose recorded owner is absent is preserved for inspection; it is not removed
+automatically. Verify its ownership and obtain authorization before removal.
 Canonical implementation resumes repeat the instruction that MCPEE, not the
 agent, runs `mcpee workflow run` and `mcpee sync`.
 The resumed SDK session does not continue pending tool calls automatically;
@@ -186,8 +232,9 @@ approvals remain mandatory. Adding application code restores code-index checks.
    naming more than ten indexed files must be narrowed. Naming a path does not
    authorize a mutation or bypass checksum and approval checks.
 2. **Impact preflight.** MCPEE shows the direct and transitive dependents of
-   the routed evidence. If the preflight is unavailable, state-changing tool
-   calls are denied.
+   the routed evidence. A missing or partial index does not by itself block
+   an ordinary project-local edit; other actions retain their approval and
+   target-verification requirements.
 3. **Context authorization.** Calling the MCP task tool authorizes the selected
    context to Copilot. Direct terminal execution still requests transfer approval.
 4. **Execution.** The selected workflow's ordered lifecycle stages are passed
@@ -200,6 +247,10 @@ approvals remain mandatory. Adding application code restores code-index checks.
    `.mcpee/reports/runs/`. Stage status is derived from local routing, impact,
    session, validation, documentation and telemetry evidence, never from
    Copilot's self-reported checklist.
+   The report records requested and SDK-observed context modes separately,
+   along with the selected workflow, observed execution outcome and acceptance
+   status. Missing telemetry remains `not-recorded`; technical checks passing
+   do not establish product acceptance.
 
 Validated canonical specifications from `docs/specifications/<state>/<feature>/`, and compatible
 historical contracts from `specs/approved/`, are included before context
@@ -210,11 +261,42 @@ phase validation requires no human approval. Contradictions, open decisions and
 risky actions still block explicitly. Invalid structured output has at most two
 same-session repairs; candidates and diagnostics are persisted and the original
 active/wall deadline remains in force.
+An explicit instruction not to approve a plan instead holds the validated draft
+for owner approval; subsequent automatic advancement cannot override that hold.
+When the owner explicitly approves a plan or tasks, call
+`mcpee_specs_approve_phase` with the current phase digest, reviewer and approval
+instruction before starting dependent work. Generating tasks alone is not approval.
 While a structured task is running, MCP status exposes its elapsed time,
 current authoring/repair/indexing phase and attempt number, with a polling delay.
 An unchanged `running` status is not evidence that useful work is progressing.
 
+Start local Git inspection with `mcpee_repository_status` in chat, or run
+`mcpee repo-status` directly if the MCP host is unavailable. It reports staged
+changes, tracked deletions, grouped untracked files and the relationship to
+the cached upstream in one response. It neither contacts GitHub nor changes
+files, and requires no model, specification or approval.
+
+Repository-only tasks such as `.gitignore` maintenance, classifying untracked
+paths, and contextual commits use the `repository-maintenance` workflow and do
+not require a product specification. That workflow proposes an exact path set,
+preserves unrelated worktree changes, and does not stage the entire repository
+or push implicitly. Explicit Git hygiene intent takes precedence over incidental
+documentation terms, not over an explicit product phase. By default this route
+uses named, indexed files and direct repository inspection rather than ranked
+application graphs or project-wide grounding. The CLI `--ground-context`
+option still opts into grounding, and file-action checks remain in force.
+A product behavior change without an approved specification
+is routed to source-bound proposal authoring and stops for owner review before
+planning or implementation.
+
 ## Context sent to Copilot
+
+Functional specification authoring redacts selected source text matching known
+secret patterns before starting a Copilot session, reports a privacy notice and
+continues. The project files remain unchanged, and redacted lines are not valid
+evidence. This check is pattern-based, may report false positives or miss
+sensitive information, and does not guarantee protection for other execution
+paths or tool reads.
 
 - **Grounded context (default).** A compact set of original local excerpts
   selected with hybrid semantic/lexical retrieval when fresh embeddings exist,
@@ -256,6 +338,15 @@ events can contain redacted tool arguments and results (see
 The project `preToolUse` hook allows recognized read-only tools and commands
 and exact MCPEE transport/status/cancellation names (including supported host
 prefixes). These transport tools are not falsely classified as read-only.
+It also permits ordinary in-project edits under the same target restrictions
+as the inner executor. The outer hook does not receive a verified task, so the
+host remains responsible for task intent and its own permission controls.
+Overwrites through `write_file`, `create_file`, or `Add File` patches remain
+gated except for the existing generated-artifact allowance. Destructive patches,
+dependency files, sensitive and operational paths, and symlinks remain gated.
+The exact native `ask_user` and `task_complete` tools and the read-only
+`mcpee_repository_status` tool are also allowed without an additional MCPEE
+permission prompt; they do not authorize subsequent actions.
 Other calls return `ask` in interactive CLI sessions and `deny` in
 known non-interactive or CI sessions. The hook accepts Copilot and VS Code
 Local harness input and emits both decision formats. Besides the read-only
@@ -284,7 +375,8 @@ guidance, not a substitute for those controls.
 
 If Copilot changes files, MCPEE:
 
-1. asks separately to refresh source indexes and both graphs;
+1. refreshes source indexes and graphs under the MCP task authorization;
+   direct CLI runs ask separately;
 2. runs the declared validation spec
    `.mcpee/workflows/<routed-workflow-id>.json`, asking for each non-read-only
    step;
@@ -469,7 +561,9 @@ sync and validation before reporting the run as failed.
   redacted results, task hashes, trace IDs, last authoring progress and owning
   process IDs under `.mcpee/state/runs/<run-id>.json`. Terminal results remain
   retrievable after restart and after later tasks; raw task text and broker
-  credentials are not stored in these snapshots.
+  credentials are not stored in these snapshots. Terminal status responses
+  identify the original run and timestamps and state that polling did not
+  start or retry work; an old result is not a new execution attempt.
 - A dead owning server without a persisted terminal result is reported as
   `interrupted`, never completed or automatically replayed. Inspect its trace,
   changed files and saved candidates; `mcpee specs recover` can restore a

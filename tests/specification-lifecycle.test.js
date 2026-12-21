@@ -19,7 +19,7 @@ const { routeTask } = require("../packages/routing-engine/src/route");
 const { syncProject } = require("../packages/source-engine/src/sync");
 
 const digest = (content) => crypto.createHash("sha256").update(content).digest("hex");
-function fixture(t) {
+function fixture(t, { question = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-canonical-spec-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   initializeProject(root);
@@ -44,7 +44,7 @@ function fixture(t) {
       acceptance_criteria: [{ given: "An anonymous reader visits the catalog.", when: "They search for a title.", then: "They see public results without signing in." }],
       evidence: [{ path: file, line: 3, quote: "Readers may search the public catalog without signing in." }],
     }],
-    open_questions: ["Which book metadata must be displayed with each search result?"],
+    open_questions: question ? ["Which book metadata must be displayed with each search result?"] : [],
     coverage: [{ path: file, line: 1, status: "covered", use_cases: ["UC-001"], reason: "The anonymous public search is specified in UC-001." }],
   };
   const sources = prepareFunctionalSources(root, [file]);
@@ -57,6 +57,54 @@ function approve(root, slug, stage) {
 function resolve(root, slug) {
   return resolveDecision(root, { slug, id: "Q-001", answer: "Display the title and author for every catalog result.", reviewer: "Product owner" });
 }
+
+test("scoped CLI status does not rewrite generated navigation", t => {
+  const { root, slug } = fixture(t);
+  const navigation = path.join(root, "docs/specifications/README.md");
+  const before = fs.readFileSync(navigation);
+  const modified = new Date("2020-01-01T00:00:00Z");
+  fs.utimesSync(navigation, modified, modified);
+  const cli = path.resolve(__dirname, "../packages/cli/bin/mcpee.js");
+  const result = JSON.parse(execFileSync(process.execPath, [
+    cli, "specs", "status", "--project", root, "--slug", slug, "--json",
+  ], { encoding: "utf8" }));
+  assert.equal(result.id, slug);
+  assert.deepEqual(fs.readFileSync(navigation), before);
+  assert.equal(fs.statSync(navigation).mtimeMs, modified.getTime());
+});
+
+test("scoped status retains manual-draft and duplicate-state handling", t => {
+  const { root } = fixture(t);
+  const lifecycle = require("../packages/spec-engine/src/lifecycle");
+  const relative = "docs/specifications/proposed/owner-draft";
+  fs.mkdirSync(path.join(root, relative), { recursive: true });
+  fs.writeFileSync(path.join(root, relative, "spec.md"), "# Owner draft\n");
+  assert.deepEqual(lifecycle.singleFeatureStatus(root, "owner-draft"),
+    listFeatures(root).find(item => item.id === "owner-draft"));
+  const duplicate = "docs/specifications/reviewed/owner-draft";
+  fs.mkdirSync(path.join(root, duplicate), { recursive: true });
+  fs.writeFileSync(path.join(root, duplicate, "spec.md"), "# Duplicate\n");
+  assert.throws(() => lifecycle.singleFeatureStatus(root, "owner-draft"), /multiple states/);
+});
+
+test("revising a decision avoids global navigation work only while the generated view remains current", t => {
+  const { root, slug } = fixture(t);
+  resolve(root, slug);
+  const lifecycle = require("../packages/spec-engine/src/lifecycle");
+  const navigation = path.join(root, "docs/specifications/README.md");
+  const modified = new Date("2020-01-01T00:00:00Z");
+  fs.utimesSync(navigation, modified, modified);
+  lifecycle.reviseDecision(root, { slug, id: "Q-001", reviewer: "Product owner",
+    answer: "Display title, author and format for every catalog result.",
+    confirmSha256: currentDigest(root, slug, "specification") });
+  assert.equal(fs.statSync(navigation).mtimeMs, modified.getTime());
+  fs.appendFileSync(navigation, "\nOwner notes must be preserved.\n");
+  lifecycle.reviseDecision(root, { slug, id: "Q-001", reviewer: "Product owner",
+    answer: "Display title, author and publication year for each result.",
+    confirmSha256: currentDigest(root, slug, "specification") });
+  assert.match(fs.readFileSync(navigation, "utf8"), /Owner notes must be preserved/);
+  assert.ok(fs.existsSync(path.join(root, "docs/specifications/MCPEE.md")));
+});
 
 test("pending owner answers remain open through CLI and MCP until explicitly settled", async t => {
   const { root, slug } = fixture(t);
@@ -75,6 +123,9 @@ test("pending owner answers remain open through CLI and MCP until explicitly set
   ], { encoding: "utf8" }));
   assert.equal(pending.pending_decisions, 1);
   assert.equal(pending.next, "clarify");
+  assert.throws(() => require("../packages/spec-engine/src/phases").validatePhase(root, slug, "plan", "{}"),
+    /pending.*block this phase.*No plan draft was generated/);
+  assert.equal(fs.existsSync(path.join(root, workspace(slug, root), "plan.json")), false);
   assert.throws(() => approve(root, slug, "specification"), /Resolve open decisions/);
   const register = path.join(root, workspace(slug, root), "decisions.json");
   const before = fs.readFileSync(register);
@@ -92,13 +143,24 @@ test("pending owner answers remain open through CLI and MCP until explicitly set
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   t.after(async () => { await client.close(); await server.close(); });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const lifecycle = require("../packages/spec-engine/src/lifecycle");
+  const originalList = lifecycle.listFeatures;
+  lifecycle.listFeatures = () => { assert.fail("A scoped status request must not scan all specifications."); };
+  try {
+    const scoped = await client.callTool({ name: "mcpee_specs_status", arguments: { slug } });
+    assert.ok(!scoped.isError, scoped.content[0].text);
+    assert.equal(JSON.parse(scoped.content[0].text)[0].id, slug);
+  } finally {
+    lifecycle.listFeatures = originalList;
+  }
   const input = { slug, id: "Q-001", answer: "Display the title and author for every catalog result.",
     reviewer: "Product owner", resolution: "resolved" };
   const settled = await client.callTool({ name: "mcpee_specs_decide", arguments: input });
   assert.ok(!settled.isError, settled.content[0].text);
   const state = JSON.parse(settled.content[0].text);
   assert.equal(state.pending_decisions, 0);
-  assert.equal(state.next, "review-specification");
+  assert.equal(state.unreconciled_decisions, 1);
+  assert.equal(state.next, "reconcile-decisions");
   assert.equal(state.specification_approved, false);
   const revised = await client.callTool({ name: "mcpee_specs_revise_decision", arguments: {
     slug, id: "Q-001", answer: "The owner publishes the validated title and author for catalog results.",
@@ -122,6 +184,115 @@ test("pending owner answers remain open through CLI and MCP until explicitly set
   const duplicate = await client.callTool({ name: "mcpee_specs_decide", arguments: input });
   assert.equal(duplicate.isError, true);
   assert.match(duplicate.content[0].text, /already resolved/);
+  const batched = await client.callTool({ name: "mcpee_specs_revise_decisions", arguments: {
+    slug, revisions: [{ id: "Q-001", answer: "The library displays the validated title, author and format." }],
+    reviewer: "Product owner", confirm_sha256: featureStatus(root, slug).reviews.specification.sha256,
+  } });
+  assert.ok(!batched.isError, batched.content[0].text);
+  const batchDecision = JSON.parse(fs.readFileSync(register, "utf8"))[0];
+  assert.equal(batchDecision.history.at(-1).answer, decision.answer);
+  assert.equal(batchDecision.answer, "The library displays the validated title, author and format.");
+});
+
+test("new owner decisions are blocked on approved bundles without changing cases", async t => {
+  const { root, slug } = fixture(t, { question: false });
+  approve(root, slug, "specification");
+  const before = featureStatus(root, slug);
+  const directory = workspace(slug, root);
+  const registerBefore = fs.readFileSync(path.join(root, directory, "decisions.json"));
+  const { createMcpServer } = require("../packages/mcp-server/src/server");
+  const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+  const server = createMcpServer({ projectRoot: root, packageRoot: path.resolve(__dirname, "..") });
+  const client = new Client({ name: "add-decision-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await server.close(); });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const input = {
+    slug, scope: "UC-001", question: "Which metadata format should catalog results use?",
+    answer: "Catalog results use a concise title and author display.", reviewer: "Product owner",
+  };
+  const added = await client.callTool({ name: "mcpee_specs_add_decision", arguments: input });
+  assert.equal(added.isError, true);
+  assert.match(added.content[0].text, /Cannot add a decision to an approved specification/);
+  const cli = path.resolve(__dirname, "../packages/cli/bin/mcpee.js");
+  const cliResult = require("node:child_process").spawnSync(process.execPath, [
+    cli, "specs", "add-decision", "--project", root, "--slug", slug, "--scope", "product",
+    "--question", "Which team owns catalog availability?", "--answer", "The catalog product team owns availability.",
+    "--reviewer", "Product owner", "--resolution", "pending", "--json",
+  ], { encoding: "utf8" });
+  assert.notEqual(cliResult.status, 0);
+  assert.match(cliResult.stderr, /Cannot add a decision to an approved specification/);
+  const after = featureStatus(root, slug);
+  assert.equal(after.reviews.specification.sha256, before.reviews.specification.sha256);
+  assert.deepEqual(after.case_reviews.map(item => [item.proposal_id, item.path]),
+    before.case_reviews.map(item => [item.proposal_id, item.path]));
+  assert.deepEqual(fs.readFileSync(path.join(root, directory, "decisions.json")), registerBefore);
+});
+
+test("decision revisions validate the whole batch and preserve each previous answer", t => {
+  const { root, document, sources } = fixture(t);
+  document.slug = "batch-catalog";
+  document.open_questions.push("Who maintains the catalog metadata?");
+  publishFunctionalSpec(root, JSON.stringify(document), sources, { automatic: true });
+  const slug = document.slug;
+  for (const [id, answer] of [["Q-001", "Show the title and author for catalog results."],
+    ["Q-002", "The catalog team maintains the displayed metadata."]]) {
+    resolveDecision(root, { slug, id, answer, reviewer: "Product owner" });
+  }
+  const directory = workspace(slug, root);
+  const jsonPath = path.join(root, directory, "decisions.json");
+  const mdPath = path.join(root, directory, "decisions.md");
+  const before = fs.readFileSync(jsonPath);
+  const digestBefore = currentDigest(root, slug, "specification");
+  const lifecycle = require("../packages/spec-engine/src/lifecycle");
+  const input = { slug, reviewer: "Product owner", confirmSha256: digestBefore,
+    revisions: [{ id: "Q-001", answer: "Show title, author and format for every result." },
+      { id: "Q-002", answer: "The library team maintains the displayed metadata." }] };
+  assert.throws(() => lifecycle.reviseDecisions(root, { ...input,
+    revisions: [input.revisions[0], { id: "Q-999", answer: "This decision does not exist." }] }), /Unknown decision/);
+  assert.deepEqual(fs.readFileSync(jsonPath), before);
+  assert.throws(() => lifecycle.reviseDecisions(root, { ...input,
+    revisions: [input.revisions[0], input.revisions[0]] }), /Unique decision IDs/);
+  assert.deepEqual(fs.readFileSync(jsonPath), before);
+  assert.throws(() => lifecycle.reviseDecisions(root, { ...input, confirmSha256: "0".repeat(64) }), /exact current/);
+  assert.deepEqual(fs.readFileSync(jsonPath), before);
+  const sync = require("../packages/source-engine/src/sync");
+  const original = sync.syncProject;
+  let calls = 0;
+  const navigation = path.join(root, "docs/specifications/README.md");
+  const modified = new Date("2020-01-01T00:00:00Z");
+  fs.utimesSync(navigation, modified, modified);
+  sync.syncProject = (...args) => { calls += 1; return original(...args); };
+  let status;
+  try {
+    status = lifecycle.reviseDecisions(root, input);
+  } finally {
+    sync.syncProject = original;
+  }
+  const decisions = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+  assert.equal(calls, 0, "Answer revisions must not refresh retrieval before specification reconciliation.");
+  assert.equal(fs.statSync(navigation).mtimeMs, modified.getTime());
+  assert.equal(status.specification_approved, false);
+  assert.notEqual(status.reviews.specification.sha256, digestBefore);
+  assert.deepEqual(decisions.map(item => item.answer), input.revisions.map(item => item.answer));
+  assert.deepEqual(decisions.map(item => item.history.at(-1).answer),
+    ["Show the title and author for catalog results.", "The catalog team maintains the displayed metadata."]);
+  assert.equal(fs.readFileSync(mdPath, "utf8"), lifecycle.renderDecisions(decisions));
+  const repeated = lifecycle.reviseDecisions(root, { ...input, confirmSha256: status.reviews.specification.sha256 });
+  assert.equal(repeated.decision_update, "unchanged");
+  assert.equal(repeated.retrieval.status, "not-checked");
+  assert.deepEqual(JSON.parse(fs.readFileSync(jsonPath, "utf8")), decisions);
+  assert.equal(currentDigest(root, slug, "specification"), status.reviews.specification.sha256);
+  const cli = path.resolve(__dirname, "../packages/cli/bin/mcpee.js");
+  const invalid = require("node:child_process").spawnSync(process.execPath, [
+    cli, "specs", "revise-decision", "--project", root, "--slug", slug,
+    "--revisions-json", "not-json", "--reviewer", "Product owner", "--confirm-sha256", status.reviews.specification.sha256,
+  ], { encoding: "utf8" });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /must be a JSON array/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(jsonPath, "utf8")), decisions);
 });
 
 test("decisions explicitly deferred to a later phase do not block current approval", t => {
@@ -200,14 +371,26 @@ test("MCP decision tool accepts explicit deferral without resolving or approving
   assert.deepEqual(fs.readFileSync(path.join(root, workspace(slug, root), "decisions.json")), before);
 });
 
-test("one workspace links real artifacts and exposes clarification before approval", (t) => {
-  const { root, slug, result } = fixture(t);
+test("one workspace links real artifacts and requires reconciliation before approval", async (t) => {
+  const { root, slug, result, document, sources } = fixture(t);
   assert.equal(result.path, `docs/specifications/proposed/${slug}/spec.md`);
   assert.equal(result.workspacePath, "docs/specifications/README.md");
   assert.equal(featureStatus(root, slug).next, "clarify");
   assert.throws(() => approve(root, slug, "specification"), /Resolve open decisions/);
   const next = resolve(root, slug);
-  assert.equal(next.next, "review-specification");
+  assert.equal(next.next, "reconcile-decisions");
+  const revised = structuredClone(document);
+  revised.open_questions = [];
+  revised.scope.push("Search results display the title and author.");
+  revised.use_cases[0].rules.push("Each search result displays its title and author.");
+  revised.decision_reconciliation = [{
+    id: "Q-001",
+    targets: [{ use_case_id: "UC-001", requirement: "Each search result displays its title and author." }],
+  }];
+  await require("../packages/spec-engine/src/functional").publishFunctionalSpecWithApproval(
+    root, JSON.stringify(revised), sources, {}, async () => true);
+  assert.equal(featureStatus(root, slug).unreconciled_decisions, 0);
+  assert.equal(featureStatus(root, slug).next, "review-specification");
   assert.throws(() => approveStage(root, { slug, reviewer: "Owner", confirmSha256: "0".repeat(64) }), /digest does not match/);
   assert.throws(() => approveStage(root, { slug, stage: "plan", reviewer: "Owner", confirmSha256: "0".repeat(64) }), /Approve specification/);
   assert.equal(approve(root, slug, "specification").next, "author-plan");
@@ -236,21 +419,33 @@ test("one workspace links real artifacts and exposes clarification before approv
   assert.match(index, /NOT verified or delivered/);
 });
 
-test("canonical approvals bind cases and decisions, and remain normative when source code drifts", (t) => {
-  const { root, slug, file } = fixture(t);
+test("canonical approvals bind cases and decisions without making unverified behavior normative", async (t) => {
+  const { root, slug, file, document, sources } = fixture(t);
   resolve(root, slug);
+  const revised = structuredClone(document);
+  revised.open_questions = [];
+  revised.scope.push("Search results display the title and author.");
+  revised.use_cases[0].rules.push("Each search result displays its title and author.");
+  revised.decision_reconciliation = [{
+    id: "Q-001",
+    targets: [{ use_case_id: "UC-001", requirement: "Each search result displays its title and author." }],
+  }];
+  await require("../packages/spec-engine/src/functional").publishFunctionalSpecWithApproval(
+    root, JSON.stringify(revised), sources, {}, async () => true);
   approve(root, slug, "specification");
   const approved = listBrownfieldSpecs(root).filter((entry) => entry.kind === "canonical-functional");
   assert.equal(approved.length, 1);
-  const context = prepareApprovedSpecContext(root, { approved_specs: approved });
-  assert.match(context.content, /Find a book without registering/);
-  assert.match(context.content, /Display the title and author/);
+  assert.equal(approved[0].status, "ready-for-implementation");
+  assert.equal(featureStatus(root, slug).authoritative, false);
+  assert.throws(() => prepareApprovedSpecContext(root, { approved_specs: approved }), /approval changed/);
   fs.appendFileSync(path.join(root, file), "\nNew source information requiring review.\n");
   assert.equal(featureStatus(root, slug).next, "synchronize-and-review-source-drift");
   assert.equal(listBrownfieldSpecs(root).filter((entry) => entry.kind === "canonical-functional").length, 1);
-  assert.match(prepareApprovedSpecContext(root, { approved_specs: approved }).content, /Source drift: drifted/);
+  assert.equal(featureStatus(root, slug).specification_approved, true);
   assert.equal(checkSpecDrift(root).drifted, 1);
-  fs.appendFileSync(path.join(root, `${workspace(slug, root)}/catalog-search.md`), "\nOwner changes after review.\n");
+  fs.appendFileSync(path.join(root, featureStatus(root, slug).case_reviews[0].path), "\nOwner changes after review.\n");
+  assert.equal(listBrownfieldSpecs(root).find(item => item.slug === slug).status, "approval-stale");
+  assert.ok(!routeTask(root, `Review ${slug}`).approved_specs.some(item => item.slug === slug));
   assert.throws(() => prepareApprovedSpecContext(root, { approved_specs: approved }), /approval changed/);
 });
 
@@ -324,10 +519,8 @@ test("migration copies atomic drafts with working links, preserves originals and
   manifest.cases[0].path = `${old}/UC-001.md`;
   manifest.cases[0].sha256 = digest(caseContent);
   fs.writeFileSync(path.join(root, old, "manifest.json"), JSON.stringify(manifest));
-  for (const name of ["spec.md", "catalog-search.md", "manifest.json", "decisions.json", "decisions.md", "lifecycle.json"]) {
-    fs.unlinkSync(path.join(canonical, name));
-  }
-  fs.rmdirSync(canonical);
+  fs.unlinkSync(path.join(root, featureStatus(root, slug).case_reviews[0].path));
+  fs.rmSync(canonical, { recursive: true });
   fs.writeFileSync(path.join(root, "docs/specifications/manual-draft.md"), "# Existing manual specification\n\nPreserve this human draft without claiming it is approved.\n");
   const migration = migrateDrafts(root);
   assert.ok(migration.some((item) => item.status === "copied-draft-not-approved"));
@@ -335,10 +528,10 @@ test("migration copies atomic drafts with working links, preserves originals and
   assert.equal(fs.readFileSync(path.join(root, `${old}.md`), "utf8"), originalIndex);
   assert.equal(fs.readFileSync(path.join(root, old, "UC-001.md"), "utf8"), caseContent);
   assert.equal(featureStatus(root, slug).reviews.specification.approved, false);
-  for (const file of ["spec.md", "UC-001.md"]) {
-    const markdown = fs.readFileSync(path.join(canonical, file), "utf8");
+  for (const file of [path.join(canonical, "spec.md"), path.join(root, featureStatus(root, slug).case_reviews[0].path)]) {
+    const markdown = fs.readFileSync(file, "utf8");
     for (const match of markdown.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
-      assert.ok(fs.existsSync(path.resolve(canonical, decodeURIComponent(match[1]))), match[1]);
+      assert.ok(fs.existsSync(path.resolve(path.dirname(file), decodeURIComponent(match[1]))), match[1]);
     }
   }
   assert.ok(migrateDrafts(root).every((item) => item.status === "preserved-existing-destination"));

@@ -24,3 +24,11 @@ docs/generated/
 /.github/skills/
 /.github/copilot-instructions.md
 /mcpee.config.yml
+/.telemetry/
+/observability/evals/chat-token-usage-report.json
+/observability/evals/iteration-value-report.json
+/observability/evals/learning-loop-report.json
+/observability/logs/learning-feedback.jsonl
+/observability/logs/routing-decisions.jsonl
+/observability/logs/session/
+/repo-intake/generated/reports/

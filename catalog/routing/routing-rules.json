@@ -87,6 +87,12 @@
       "skills": ["knowledge", "documentation", "quality"]
     },
     {
+      "workflow": "repository-maintenance",
+      "keywords": ["repository maintenance", "repository hygiene", "local repository operations", "local operations", "contextual commit", "commit", "git status", "gitignore", ".gitignore", "untracked files", "sin seguimiento", "fuente de verdad", "fuentes de verdad", "source of truth", "archivos generados", "generated artifacts"],
+      "agent": "orchestrator",
+      "skills": ["analysis", "knowledge", "quality", "evidence-and-findings"]
+    },
+    {
       "workflow": "ingest-knowledge",
       "keywords": ["knowledge", "index", "ingest", "sources", "source", "catalog"],
       "agent": "documentation",
@@ -100,7 +106,7 @@
     },
     {
       "workflow": "resolve-bug",
-      "keywords": ["bug", "broken", "regression", "wrong", "fails", "failure", "error", "fix", "issue"],
+      "keywords": ["bug", "broken", "regression", "wrong", "fails", "failure", "error", "fix", "issue", "corrige", "corregir", "arregla", "arreglar", "fallo", "regresion"],
       "agent": "qa",
       "skills": ["analysis", "implementation", "quality"]
     },

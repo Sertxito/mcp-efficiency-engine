@@ -26,7 +26,8 @@ function featureInventory(root) {
   return featureDirectories(root).filter(({ directory }) =>
     fs.existsSync(projectPath(root, `${directory}/manifest.json`)) &&
     (!directory.startsWith(`${SPEC_ROOT}/approved/`) || !fs.existsSync(projectPath(root, `${directory}/evidence.json`))))
-    .map(({ slug }) => readFeature(root, slug));
+    .map(({ slug }) => readFeature(root, slug))
+    .filter(({ manifest }) => !manifest.proposal_lineage);
 }
 
 function currentFeature(root, scope, inventory = featureInventory(root)) {
@@ -144,13 +145,17 @@ function modelAdvice(root, failedEntry, currentReport) {
 }
 
 function authorBrownfield(root, options = {}) {
-  return withSpecificationScopePlanning(root, () => authorBrownfieldBatch(root, options));
+  return withSpecificationScopePlanning(root, () => authorBrownfieldBatch(root, options),
+    { incremental: options.incremental === true });
 }
 
 async function authorBrownfieldBatch(root, options = {}) {
   if (options.authorized !== true) throw new Error("Requesting complete brownfield authorizes Copilot source transfer and quota use; local preparation alone does not.");
   const requestedConcurrency = options.concurrency ?? "auto";
   brownfieldConcurrency(0, requestedConcurrency);
+  if (options.incremental && requestedConcurrency !== "auto" && requestedConcurrency !== 1) {
+    throw new Error("Incremental proposal authoring serializes source-transfer approvals; concurrency must be 1.");
+  }
   let concurrency = 0;
   const lastDomains = options.lastDomains ?? [];
   if (!Array.isArray(lastDomains) || lastDomains.some(domain => typeof domain !== "string" || !/^[a-z0-9-]+$/.test(domain))) {
@@ -162,6 +167,7 @@ async function authorBrownfieldBatch(root, options = {}) {
   let heartbeat;
   let heartbeatError;
   let quotaBlocked = null;
+  let approvalDenied = null;
   const id = crypto.randomUUID();
   const reportPath = `.mcpee/reports/brownfield/${id}.json`;
   const record = {
@@ -198,8 +204,15 @@ async function authorBrownfieldBatch(root, options = {}) {
     record.excluded_sources = planning.excluded;
     record.phases.push({ phase: "source-preparation", status: planning.status });
     if (!planning.scopes.length) {
+      if (options.incremental && !planning.blocked.length) {
+        record.status = "completed";
+        record.phases.push({ phase: "functional-proposals", status: "completed" });
+        return { ...record, report: reportPath, exitCode: 0 };
+      }
       record.status = "blocked";
-      record.reason = "Complete source conversion and bounded preparation before paid authoring. No input was silently dropped.";
+      record.reason = options.incremental
+        ? "Review the blocked source changes before functional proposals can be completed."
+        : "Complete source conversion and bounded preparation before paid authoring. No input was silently dropped.";
       return { ...record, report: reportPath, exitCode: 1 };
     }
     const resume = options.resumeSessionId
@@ -248,7 +261,7 @@ async function authorBrownfieldBatch(root, options = {}) {
       await new Promise(resolve => setImmediate(resolve));
     }
     const pending = scopes.filter(scope => record.scopes.find(entry => entry.id === scope.id).status === "pending");
-    concurrency = brownfieldConcurrency(pending.length, requestedConcurrency);
+    concurrency = options.incremental ? Math.min(1, pending.length) : brownfieldConcurrency(pending.length, requestedConcurrency);
     record.concurrency = concurrency;
     record.pending_authoring_units = pending.length;
     record.phases.push({ phase: "authoring-preparation", status: "ready",
@@ -285,7 +298,39 @@ async function authorBrownfieldBatch(root, options = {}) {
           Object.assign(entry, existing, { status: "preserved-current" });
         } else {
           const plan = require("../../routing-engine/src/route").routeTask(root, scope.task);
-          const executionOptions = scope.id === resumeScope?.id ? { resumeSessionId: options.resumeSessionId } : {};
+          let contextPackage;
+          if (options.incremental) {
+            const checkScope = () => {
+              const fresh = withSpecificationScopePlanning(root, () => buildSpecificationScopes(root), { incremental: true });
+              const current = fresh.scopes.find(item => item.id === scope.id);
+              if (!current || current.task !== scope.task ||
+                  JSON.stringify(current.source_selections) !== JSON.stringify(scope.source_selections)) {
+                throw new Error(`Incremental scope ${scope.id} changed; synchronize and review it again before transfer.`);
+              }
+              return JSON.stringify(scope.predecessors.map(id => {
+                const status = featureStatus(root, id);
+                return [id, status.authoritative, status.reviews.specification.sha256, status.drift];
+              }));
+            };
+            const predecessorSnapshot = checkScope();
+            plan.approved_specs = plan.approved_specs.filter(spec => scope.predecessors.includes(spec.slug));
+            contextPackage = plan.approved_specs.length
+              ? require("./contracts").prepareApprovedSpecContext(root, plan) : null;
+            if (typeof options.authorizeScope !== "function") {
+              throw new Error("Incremental proposal authoring requires a source-transfer approval channel.");
+            }
+            if (!await options.authorizeScope(scope, plan, contextPackage)) {
+              approvalDenied = entry;
+              throw new Error("Source transfer was not approved; no model session was started.");
+            }
+            if (checkScope() !== predecessorSnapshot) {
+              throw new Error("Related specification state changed during transfer approval; review the new context before retrying.");
+            }
+          }
+          const executionOptions = {
+            ...(scope.id === resumeScope?.id ? { resumeSessionId: options.resumeSessionId } : {}),
+            ...(contextPackage ? { contextPackage } : {}),
+          };
           const result = await execute(scope, plan, executionOptions);
           const published = currentFeature(root, scope);
           if (!published || !result?.specification) {
@@ -311,7 +356,7 @@ async function authorBrownfieldBatch(root, options = {}) {
       let next = 0;
       const worker = async () => {
         try {
-          while (next < group.length && !quotaBlocked) {
+          while (next < group.length && !quotaBlocked && !approvalDenied) {
             signal.throwIfAborted();
             await processScope(group[next++]);
           }
@@ -325,8 +370,14 @@ async function authorBrownfieldBatch(root, options = {}) {
       if (failure) throw failure.reason;
     };
     await runGroup(pending.filter(scope => !lastDomains.includes(scope.domain)));
-    if (!quotaBlocked) await runGroup(pending.filter(scope => lastDomains.includes(scope.domain)));
+    if (!quotaBlocked && !approvalDenied) await runGroup(pending.filter(scope => lastDomains.includes(scope.domain)));
     if (heartbeatError) throw heartbeatError;
+    if (approvalDenied) {
+      record.status = "partial";
+      record.reason = `Source transfer was not approved for ${approvalDenied.id}; no further scopes were started.`;
+      record.phases.push({ phase: "functional-proposals", status: record.status });
+      return { ...record, report: reportPath, exitCode: 1 };
+    }
     if (quotaBlocked) {
       record.model_advice = modelAdvice(root, quotaBlocked, record);
       record.status = "partial";

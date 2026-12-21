@@ -77,7 +77,8 @@ try {
     filePath.startsWith(".mcpee/") ||
     filePath.startsWith(".github/") ||
     filePath.startsWith(".codegraph/") ||
-    filePath.startsWith("knowledge/") ||
+    (filePath.startsWith("knowledge/") &&
+      !filePath.startsWith("knowledge/sources/business/")) ||
     filePath.startsWith("docs/generated/") ||
     /^templates\/specialist-acceptance\/.*\/(?:bin|obj)\//.test(filePath) ||
     /^templates\/specialist-acceptance\/.*\/(?:node_modules|dist|__pycache__)\//.test(filePath) ||
@@ -92,6 +93,19 @@ try {
   assert.equal(dryRun.version, metadata.version);
   assert.equal(metadata.bin.mcpee, metadata.bin["mcp-efficiency-engine"]);
   assert.ok(packagedFiles.has("LICENSE"));
+  for (const required of [
+    "docs/README.md",
+    "docs/specifications/README.md",
+    "docs/specifications/MCPEE.md",
+    "docs/specifications/approved/estabilizacion-flujos-mcpee/spec.md",
+    "docs/specifications/approved/recuperacion-indices-obsoletos/spec.md",
+    "docs/specifications/approved/recuperacion-mcpee/spec.md",
+    "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+    "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+    "knowledge/sources/business/recuperacion-mcpee.md",
+  ]) {
+    assert.ok(packagedFiles.has(required), `Missing project documentation from npm package: ${required}`);
+  }
   for (const asset of ["copilot-sdk.cjs", "build.json", "THIRD-PARTY-NOTICES.txt"]) {
     assert.ok(packagedFiles.has(`packages/execution-engine/runtime/${asset}`), `Missing SDK runtime asset: ${asset}`);
   }
@@ -298,6 +312,15 @@ try {
   assert.match(codeInitOutput, /CodeGraph init completed/);
   assert.ok(fs.existsSync(path.join(projectRoot, ".github", "copilot-instructions.md")));
   assert.ok(fs.existsSync(path.join(projectRoot, ".mcpee", "generated", "project-capabilities.json")));
+  assert.ok(fs.existsSync(path.join(projectRoot, ".mcpee", "runtime", "mcp-server.cjs")));
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(projectRoot, ".mcp.json"), "utf8")).mcpServers.mcpee,
+    {
+      type: "stdio",
+      command: "node",
+      args: ["./.mcpee/runtime/mcp-server.cjs"],
+    },
+  );
 
   const userInstructions = path.join(projectRoot, ".github", "copilot-instructions.md");
   const customContent = "# Consumer-owned instructions\n\nPreserve this project's conventions.\n";

@@ -11,7 +11,8 @@ const { readCatalog } = require("../packages/copilot-renderer/src/render");
 const { detectProjectCapabilities } = require("../packages/copilot-renderer/src/project-capabilities");
 const { syncProject } = require("../packages/source-engine/src/sync");
 const { discoverBrownfieldSpec, ratifyBrownfieldSpec, listBrownfieldSpecs } = require("../packages/spec-engine/src/brownfield");
-const { isSpecificationTask, prepareFunctionalSources, selectFunctionalSources, functionalPrompt, applyFunctionalRepair, validateFunctionalSpec, publishFunctionalSpec, publishFunctionalSpecWithApproval } = require("../packages/spec-engine/src/functional");
+const { isSpecificationTask, prepareFunctionalSources, redactSelectedFunctionalSources, selectFunctionalSources, functionalPrompt, applyFunctionalRepair, validateFunctionalSpec, publishFunctionalSpec, publishFunctionalSpecWithApproval } = require("../packages/spec-engine/src/functional");
+const { redact } = require("../packages/core/src/telemetry");
 const { runCopilotTask, createCopilotHooks } = require("../packages/execution-engine/src/copilot");
 const { routeTask } = require("../packages/routing-engine/src/route");
 const { affirmativeText, isReadOnlyTask, requestsArtifact } = require("../packages/spec-engine/src/intent");
@@ -71,6 +72,7 @@ function draft(file) {
         { path: file, line: 7, quote: "Official teams consist of four participants." }],
     }],
     open_questions: ["Who confirms the registration opening date and authorized link?"],
+    decision_reconciliation: [],
     coverage: [
       { path: file, line: 3, status: "covered", use_cases: ["UC-001"], reason: "Registration state and unavailable destination are explicitly described." },
       { path: file, line: 6, status: "covered", use_cases: ["UC-001"], reason: "The visitor reads the confirmed official team size." },
@@ -80,7 +82,8 @@ function draft(file) {
 after(() => roots.forEach((root) => fs.rmSync(root, { recursive: true, force: true })));
 
 test("specification intent distinguishes authoring from ordinary audits and coding", () => {
-  for (const task of ["Prepara las especificaciones funcionales de League", "Genera casos de uso del documento", "Draft functional specifications", "hazme el greenfield", "Quiero que hagas el greenfield con estos documentos", "brownfield del proyecto"]) {
+  for (const task of ["Crear únicamente la especificación de la funcionalidad canónica calendario como requisito previo para la integración. No implementar ni aprobar.",
+    "Genera la especificación funcional del calendario.", "Prepara las especificaciones funcionales de League", "Genera casos de uso del documento", "Draft functional specifications", "hazme el greenfield", "Quiero que hagas el greenfield con estos documentos", "brownfield del proyecto"]) {
     assert.equal(isSpecificationTask(task), true, task);
   }
   for (const task of ["Fix a bug in the greenfield detector", "Review the functional specification", "Explain use cases", "Create a website", "Write tests for the specification parser",
@@ -88,7 +91,9 @@ test("specification intent distinguishes authoring from ordinary audits and codi
     "Diagnóstico: la ejecución acabó en generación de especificaciones funcionales.",
     "El fallo previo fue «Genera las especificaciones funcionales»; explica por qué.",
     "Revisión de solo lectura: genera especificaciones si el router lo permite.",
-    "Do not generate functional specifications; inspect the router."]) {
+    "Do not generate functional specifications; inspect the router.",
+    "No crear la especificación del calendario; revisa el router.",
+    "Explica «crear la especificación del calendario»."]) {
     assert.equal(isSpecificationTask(task), false, task);
   }
   for (const task of ["No implementes nada; genera las especificaciones funcionales", "Without changing code, draft the use cases"]) {
@@ -266,9 +271,9 @@ test("unbounded functional authoring supplies every source line rather than retr
   for (const [index, line] of lines.entries()) {
     assert.ok(prompt.includes(`${index + 1}: ${line}`), `Missing source line ${index + 1}`);
   }
-  assert.match(prompt, /do not replace it with retrieved fragments/);
+  assert.match(prompt, /analyze the complete supplied text without replacing it with retrieved fragments/);
   assert.match(prompt, /do not defer documented behavior because of unavailable tools/);
-  assert.match(prompt, /only explicit specification approval establishes/);
+  assert.match(prompt, /only an approved proposal with verified implementation becomes a source of truth/);
 });
 
 test("functional prompt explains in-section evidence boundaries before generation", () => {
@@ -332,12 +337,12 @@ test("readable specifications preserve flows, acceptance criteria, traceability 
   const response = JSON.stringify(draft(file));
   const result = publishFunctionalSpec(root, response, sources);
   assert.equal(result.path, "docs/specifications/proposed/league-public-participation/spec.md");
-  assert.match(result.content, /\[registration-status\]\(registration-status\.md\)/);
+  assert.match(result.content, /\[registration-status\]\(\.\.\/P01%20-%20registration-status\.md\)/);
   const atomic = fs.readFileSync(path.join(root, result.casePaths[0]), "utf8");
   assert.match(atomic, /### UC-001 - Check team registration availability/);
   assert.match(atomic, /Main flow/);
   assert.match(atomic, /Given:?\*\*/);
-  assert.match(atomic, /(?:\.\.\/){4}knowledge\/sources\/business\/league\.md#L4/);
+  assert.match(atomic, /(?:\.\.\/){3}knowledge\/sources\/business\/league\.md#L4/);
   assert.match(atomic, /Product index/);
   const manifest = JSON.parse(fs.readFileSync(path.join(root, result.manifestPath)));
   assert.equal(manifest.cases[0].sha256, crypto.createHash("sha256").update(atomic).digest("hex"));
@@ -440,7 +445,7 @@ test("a revision archive modified after approval blocks proposal replacement", a
   assert.equal(fs.readFileSync(path.join(root, first.path), "utf8"), previous);
 });
 
-test("specification revisions retain unmatched decisions and history without reusing their IDs", async () => {
+test("specification revisions require exact mappings to reconcile answers and retain pending decisions", async () => {
   const { root, file, sources } = fixture();
   const original = draft(file);
   original.open_questions = ["Which confirmed date should the public calendar show?"];
@@ -454,6 +459,20 @@ test("specification revisions retain unmatched decisions and history without reu
     confirmSha256: currentDigest(root, original.slug, "specification") });
   const changed = structuredClone(original);
   changed.open_questions = ["Which registration destination should the public page display?"];
+  changed.use_cases[0].rules.push("Show the date when the organizer confirms it.");
+  const firstRevision = await publishFunctionalSpecWithApproval(root, JSON.stringify(changed), sources, {},
+    async revision => revision.decision_history.history_entries === 1);
+  assert.ok(firstRevision.revision);
+  assert.equal(firstRevision.lifecycle.unreconciled_decisions, 1);
+
+  changed.decision_reconciliation = [{
+    id: "Q-001",
+    targets: [{ use_case_id: "UC-001", requirement: "Show the date when the organizer confirms it." }],
+  }];
+  const invalidMapping = structuredClone(changed);
+  invalidMapping.decision_reconciliation[0].targets[0].requirement += " This text is not in the case.";
+  assert.throws(() => publishFunctionalSpec(root, JSON.stringify(invalidMapping), sources),
+    /must quote an exact requirement/);
   await publishFunctionalSpecWithApproval(root, JSON.stringify(changed), sources, {},
     async revision => revision.decision_history.history_entries === 1);
   const directory = "docs/specifications/proposed/league-public-participation";
@@ -465,11 +484,29 @@ test("specification revisions retain unmatched decisions and history without reu
   assert.equal(historical.id, "Q-001");
   assert.equal(historical.question, original.open_questions[0]);
   assert.equal(historical.answer, "Show the date when it is confirmed by the organizer.");
+  assert.equal(historical.historical_reason, "reconciled-into-current-specification");
+  assert.deepEqual(historical.reconciled_to, changed.decision_reconciliation[0].targets);
   assert.equal(historical.history.length, 1);
   assert.equal(featureStatus(root, original.slug).pending_decisions, 1);
+  assert.equal(featureStatus(root, original.slug).unreconciled_decisions, 0);
   const markdown = fs.readFileSync(path.join(root, `${directory}/decisions.md`), "utf8");
-  assert.match(markdown, /Historical, not mapped to a current question/);
+  assert.match(markdown, /Reconciled into the current specification/);
+  assert.match(markdown, /Show the date when the organizer confirms it/);
   assert.match(markdown, /Show the date when it is confirmed by the organizer/);
+});
+
+test("functional revisions cannot silently remove pending decisions", () => {
+  const { root, file, sources } = fixture();
+  const original = draft(file);
+  const first = publishFunctionalSpec(root, JSON.stringify(original), sources);
+  const before = fs.readFileSync(path.join(root, first.path), "utf8");
+  const changed = structuredClone(original);
+  changed.open_questions = ["Which registration destination should the public page display?"];
+
+  assert.throws(() => publishFunctionalSpec(root, JSON.stringify(changed), sources),
+    /Unresolved decision Q-001 cannot be removed/);
+  assert.equal(fs.readFileSync(path.join(root, first.path), "utf8"), before);
+  assert.equal(require("../packages/spec-engine/src/lifecycle").featureStatus(root, original.slug).pending_decisions, 1);
 });
 
 test("validation rejects empty, generic, ungrounded and incompletely mapped output", () => {
@@ -521,14 +558,15 @@ test("atomic specifications have short capability names, navigable prerequisites
   }));
   const result = publishFunctionalSpec(root, JSON.stringify(document), sources);
   assert.deepEqual(result.casePaths, [
-    "docs/specifications/proposed/about-us/about-us-staff.md", "docs/specifications/proposed/about-us/about-us-ambassador.md",
+    "docs/specifications/proposed/P01 - about-us-staff.md",
+    "docs/specifications/proposed/P02 - about-us-ambassador.md",
   ]);
   const dependent = fs.readFileSync(path.join(root, result.casePaths[1]), "utf8");
-  assert.match(dependent, /\[UC-001\]\(about-us-staff\.md\)/);
+  assert.match(dependent, /\[UC-001\]\(P01%20-%20about-us-staff\.md\)/);
   assert.doesNotMatch(dependent, /\]\(UC-\d{3}\.md\)/);
   const index = fs.readFileSync(path.join(root, result.workspacePath), "utf8");
-  assert.match(index, /\[about-us-staff\]\(proposed\/about-us\/about-us-staff\.md\)/);
-  assert.match(index, /\[about-us-ambassador\]\(proposed\/about-us\/about-us-ambassador\.md\)/);
+  assert.match(index, /\[Browse the staff profiles\]\(proposed\/P01%20-%20about-us-staff\.md\) \(P01\)/);
+  assert.match(index, /\[Browse the ambassador profiles\]\(proposed\/P02%20-%20about-us-ambassador\.md\) \(P02\)/);
   assert.match(index, /same product workspace for greenfield and brownfield/i);
   assert.equal(fs.existsSync(path.join(root, "specs")), false);
   const manifest = JSON.parse(fs.readFileSync(path.join(root, result.manifestPath), "utf8"));
@@ -555,7 +593,7 @@ test("naming rejects ambiguous, internal, reserved and overlong names before wri
   const legacyResponse = draft(file);
   delete legacyResponse.use_cases[0].slug;
   assert.deepEqual(publishFunctionalSpec(root, JSON.stringify(legacyResponse), sources).casePaths,
-    ["docs/specifications/proposed/league-public-participation/check-team-registration-availability.md"]);
+    ["docs/specifications/proposed/P01 - check-team-registration-availability.md"]);
 });
 
 test("generic greenfield includes all seven product documents, not only keyword top-five matches", () => {
@@ -566,7 +604,7 @@ test("generic greenfield includes all seven product documents, not only keyword 
   }
   syncProject(root);
   const plan = routeTask(root, "Haz el greenfield con la documentacion del proyecto");
-  assert.equal(plan.functional_specification.mode, "greenfield");
+  assert.equal(plan.functional_specification.mode, "source-based");
   assert.equal(plan.knowledge.length, 7);
   assert.ok(plan.knowledge.every((source) => source.selection === "product-documentation"));
   const scoped = routeTask(root, `Draft functional specifications from ${file}`);
@@ -604,7 +642,18 @@ test("documentation-only projects remain greenfield with npm-init metadata and n
   }));
   syncProject(root);
   assert.equal(detectProjectCapabilities(root, readCatalog().catalog).has_code_signals, false);
-  assert.equal(routeTask(root, "haz el greenfield").functional_specification.mode, "greenfield");
+  assert.equal(routeTask(root, "haz el greenfield").functional_specification.mode, "source-based");
+});
+
+test("specification authoring does not switch lifecycle when a documentation-only project gains code", () => {
+  const { root, file } = fixture();
+  syncProject(root);
+  const task = `Draft functional specifications from ${file}`;
+  assert.equal(routeTask(root, task).functional_specification.mode, "source-based");
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  fs.writeFileSync(path.join(root, "src", "library.js"), "module.exports = () => 'available';\n");
+  syncProject(root);
+  assert.equal(routeTask(root, task).functional_specification.mode, "source-based");
 });
 
 test("a non-League greenfield routes and executes through independent case files with working links and dependency checks", async () => {
@@ -659,7 +708,7 @@ test("a non-League greenfield routes and executes through independent case files
   unknown.use_cases[1].dependencies = ["UC-099"];
   assert.throws(() => publishFunctionalSpec(root, JSON.stringify(unknown), sources), /Invalid prerequisite use case in UC-002/);
   const plan = routeTask(root, "Run the greenfield process using the project documentation; stop at atomic use-case specifications.");
-  assert.equal(plan.functional_specification.mode, "greenfield");
+  assert.equal(plan.functional_specification.mode, "source-based");
   assert.deepEqual(plan.knowledge.map((source) => source.source_path), [file]);
   const execution = await runCopilotTask(root, "Run the greenfield process using the project documentation", plan, {
     approved: true,
@@ -739,7 +788,7 @@ test("authored behavior fills matching review proposals without manual copying o
   assert.equal(repeat.reviews[0].status, "preserved-existing-review");
   assert.throws(() => ratifyBrownfieldSpec(root, { slug: review.slug, reviewer: "Fixture owner", confirmSha256: "0".repeat(64) }), /Proposal changed/);
   ratifyBrownfieldSpec(root, { slug: review.slug, reviewer: "Fixture owner", confirmSha256: review.sha256 });
-  assert.ok(listBrownfieldSpecs(root).some(({ status }) => status === "approved"));
+  assert.ok(listBrownfieldSpecs(root).some(({ status }) => status === "approved-unverified"));
 });
 
 test("missing product sources fail before creating an SDK client", async () => {
@@ -749,6 +798,71 @@ test("missing product sources fail before creating an SDK client", async () => {
     workflow: { id: "refine-backlog" }, agent: { id: "product" }, knowledge: [],
   }, { approved: true, clientFactory: () => { started = true; } }), /no product sources/);
   assert.equal(started, false);
+});
+
+for (const mode of ["greenfield", "brownfield"]) {
+  test(`${mode} authoring redacts detected sensitive source content and continues`, async () => {
+    const { root, file } = fixture();
+    const marker = "FAKE_VALUE_FOR_LOCAL_TEST_482917";
+    const contextMarker = `glpat-${"c".repeat(24)}`;
+    fs.appendFileSync(path.join(root, file), `\nAPI_TOKEN=${marker}\n`);
+    let prompt;
+    const result = await runCopilotTask(root, `Draft ${mode} functional specifications`, {
+      workflow: { id: "refine-backlog" }, agent: { id: "product" }, knowledge: [{ source_path: file }],
+    }, {
+      approved: true,
+      contextPackage: { kind: "grounded", content: `Additional source context: ${contextMarker}`, files: [] },
+      clientFactory: () => ({
+        async start() {}, async stop() {},
+        async createSession() {
+          return {
+            sessionId: `20000000-0000-4000-8000-${mode === "greenfield" ? "000000000021" : "000000000022"}`,
+            async sendAndWait(message) {
+              prompt = message.prompt;
+              return { data: { content: JSON.stringify(draft(file)) } };
+            },
+            async disconnect() {},
+          };
+        },
+      }),
+    });
+    assert.ok(prompt && !prompt.includes(marker));
+    assert.ok(!prompt.includes(contextMarker));
+    assert.match(prompt, /API_TOKEN=\[REDACTED\]/);
+    assert.match(prompt, /Additional source context: \[REDACTED\]/);
+    assert.match(prompt, /redacted before submission/);
+    assert.ok(result.content.startsWith("Privacy notice: pattern-matched sensitive values were redacted"));
+    assert.equal(result.privacy.redacted_ranges[0].path, file);
+    assert.ok(result.privacy.prompt_context_redacted_line_count > 0);
+    assert.ok(fs.readFileSync(path.join(root, file), "utf8").includes(marker));
+  });
+}
+
+test("sensitive source redaction preserves selected line numbers and original files", () => {
+  const { root, file } = fixture();
+  const marker = "FAKE_KEY_MATERIAL_FOR_LOCAL_TEST";
+  fs.appendFileSync(path.join(root, file),
+    `\n-----BEGIN PRIVATE KEY-----\n${marker}\n-----END PRIVATE KEY-----\n`);
+  const original = fs.readFileSync(path.join(root, file), "utf8");
+  const result = redactSelectedFunctionalSources(prepareFunctionalSources(root, [file]));
+  const safe = result.sources[0];
+  assert.ok(result.findings.length > 0);
+  assert.ok(!safe.lines.join("\n").includes(marker));
+  assert.equal(safe.lines.length, original.split("\n").length);
+  assert.equal(safe.lines[safe.lines.length - 4], "[REDACTED]");
+  assert.equal(fs.readFileSync(path.join(root, file), "utf8"), original);
+});
+
+test("expanded secret patterns redact common provider credentials without shifting lines", () => {
+  const values = [
+    `Google API key: ${`AIza${"A".repeat(35)}`}`,
+    `GitLab token: glpat-${"b".repeat(24)}`,
+    "Azure AccountKey=local-test-account-key",
+  ];
+  const safe = redact(values.join("\n"));
+  assert.doesNotMatch(safe, /AIzaA{35}|glpat-b{24}|local-test-account-key/);
+  assert.match(safe, /AccountKey=\[REDACTED\]/);
+  assert.equal(safe.split("\n").length, values.length);
 });
 
 test("specification authoring denies model writes and shell actions without another approval", async () => {
@@ -841,7 +955,7 @@ test("functional routing takes priority over document and frontend keywords", ()
   syncProject(root);
   const plan = routeTask(root, "Prepara las especificaciones funcionales greenfield de la web a partir del documento");
   assert.equal(plan.agent.id, "product");
-  assert.equal(plan.functional_specification.mode, "greenfield");
+  assert.equal(plan.functional_specification.mode, "source-based");
   assert.ok(plan.skills.some(({ id }) => id === "requirements-discovery"));
   assert.equal(plan.knowledge[0].source_path, file);
   assert.equal(plan.knowledge_graph_status.codegraph, "not-applicable-documentation-only");

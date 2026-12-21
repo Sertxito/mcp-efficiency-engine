@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -191,11 +192,13 @@ test("combined installed overrides refresh to split guides and persist removal i
 test("refresh removes obsolete owned guides but preserves user-authored instructions", t => {
   const obsolete = ".github/instructions/mcpee-stack-backend-dotnet-python-node.instructions.md";
   const customized = ".github/instructions/mcpee-stack-frontend-angular-react.instructions.md";
+  const obsoleteContent = `${GENERATED_MARKER}\nold guide`;
   const root = project(t, {
-    [obsolete]: `${GENERATED_MARKER}\nold guide`,
+    [obsolete]: obsoleteContent,
     [customized]: "user guidance\n",
     ".mcpee/generated/catalog-manifest.json": JSON.stringify({
       generated_by: "mcpee", files: [obsolete, customized],
+      file_sha256: { [obsolete]: crypto.createHash("sha256").update(obsoleteContent).digest("hex") },
     }),
   });
   renderCatalog(root);

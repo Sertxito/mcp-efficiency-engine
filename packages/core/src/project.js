@@ -90,18 +90,27 @@ applicable; do not initialize Git or block document creation. Projects without
 application code do not require CodeGraph health or a code index for this work.
 Keep source provenance, specification review gates and validation intact.
 
-For every engineering request about this project, use the project-scoped
-mcpee_run MCP tool in ordinary Copilot Chat. It routes the task through MCPEE
-and the Copilot CLI agent runtime; do not require the user to invoke a special
-chat participant or repeat the same work in Chat.
+Repository-only work such as Git hygiene, .gitignore maintenance, and
+contextual commits does not require a product specification. Product behavior
+changes still use the specification lifecycle; when a required specification
+is missing, prepare a source-bound proposal and stop for explicit owner review
+before planning or implementation. For a commit, preserve unrelated changes,
+show the exact paths to be staged, and never stage the whole worktree or push
+without a separate request.
 
-Human approval is required before any file write or other action that changes
-project/system state, affects permissions, deploys, publishes, deletes data, or
-sends project data externally. If the exact target and consequence are not
-clearly authorized by the user's request, explain the impact and ask first.
-Read-only inspection and verified local checks may proceed without approval.
-Never treat an agent plan, a TODO, a passing evaluation, or a prior approval for
-a different action as authorization.
+Use mcpee_repository_status for local Git inventory. Return the result directly;
+if the MCP tool is unavailable, use the local mcpee repo-status command.
+Use the project-scoped mcpee_run MCP tool in ordinary Copilot Chat for tasks
+that need delegated execution. Do not require a special chat participant.
+
+The user's task authorizes ordinary, task-scoped local file creation and edits;
+do not request approval separately for each file. Require explicit approval
+before destructive actions, dependency changes, sensitive or operational
+configuration, broad architectural rewrites or migrations, permission changes,
+deployment, publication, or external data transfer. Read-only inspection and
+verified local checks may proceed without approval. Never treat an agent plan,
+a TODO, a passing evaluation, or a prior approval for a different action as
+authorization.
 
 MCPEE records supported Copilot hook events locally. Do not copy credentials or
 personal data into project memory or committed artifacts.
@@ -295,6 +304,29 @@ function initializeProject(projectRoot, options = {}) {
   const created = [];
   const preserved = [];
   const updated = [];
+  const projectName = path.basename(root) || "project";
+  const statePath = path.join(root, ".mcpee/state/project.json");
+  for (const relative of [".mcpee", ".mcpee/state", ".mcpee/state/project.json"]) {
+    const target = path.join(root, relative);
+    if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Refusing to follow a symbolic link inside the project: ${target}`);
+    }
+  }
+  if (!fs.existsSync(statePath)) {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    const state = {
+      schema_version: 1,
+      generated_by: "mcpee",
+      project_name: projectName,
+      initialized_at: new Date().toISOString(),
+      platform_version: require("../../../package.json").version,
+      ...(options.startupMode ? { startup: { mode: options.startupMode, status: "pending" } } : {}),
+    };
+    fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+    created.push(".mcpee/state/project.json");
+  } else {
+    preserved.push(".mcpee/state/project.json");
+  }
   for (const relative of PROJECT_DIRECTORIES) {
     const directory = path.join(root, relative);
     if (!fs.existsSync(directory)) {
@@ -302,7 +334,6 @@ function initializeProject(projectRoot, options = {}) {
       created.push(relative);
     }
   }
-  const projectName = path.basename(root) || "project";
   for (const [relative, contentFactory] of PROJECT_FILES) {
     const result = writeIfMissing(root, relative, contentFactory(projectName), options);
     if (result === "preserved") preserved.push(relative);
@@ -317,20 +348,6 @@ function initializeProject(projectRoot, options = {}) {
   }
   if (ensureRuntimeIgnoreRules(root)) {
     created.push(".mcpee/.gitignore (runtime exclusions added)");
-  }
-  const statePath = path.join(root, ".mcpee/state/project.json");
-  if (!fs.existsSync(statePath)) {
-    const state = {
-      schema_version: 1,
-      generated_by: "mcpee",
-      project_name: projectName,
-      initialized_at: new Date().toISOString(),
-      platform_version: require("../../../package.json").version,
-    };
-    fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-    created.push(".mcpee/state/project.json");
-  } else {
-    preserved.push(".mcpee/state/project.json");
   }
   const mcpStatePath = path.join(root, ".mcpee/state/mcp-server.json");
   if (fs.existsSync(mcpStatePath) && fs.lstatSync(mcpStatePath).isSymbolicLink()) {

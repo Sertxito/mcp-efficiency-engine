@@ -3,7 +3,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { recordEvent, readEvents } = require("../../core/src/telemetry");
+const { recordEvent, forEachEvent } = require("../../core/src/telemetry");
 const { maskCode } = require("../../core/src/syntax");
 
 const GRAPH_PATH = ".mcpee/graphs/unified/graph.json";
@@ -41,7 +41,12 @@ function assertSafeProjectPath(root, relative, label, options = {}) {
         break;
       }
       if (error.code === "ENOENT" || error.code === "ENOTDIR") {
-        throw new Error(`${label} path does not exist: ${relative}`);
+        const missing = new Error(`${label} path does not exist: ${relative}`);
+        if (label === "Impact source") {
+          missing.code = "MCPEE_IMPACT_SOURCE_STALE";
+          missing.source_path = relative;
+        }
+        throw missing;
       }
       throw error;
     }
@@ -460,23 +465,23 @@ function booleanClaims(text, source, category) {
 
 function latestCodeGraphRuntimeClaim(projectRoot) {
   const sourcePath = ".mcpee/telemetry/events/copilot.jsonl";
-  const events = readEvents(projectRoot);
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
+  let latest = null;
+  let index = 0;
+  forEachEvent(projectRoot, event => {
+    index += 1;
     if (event.event_name !== "knowledge.codegraph.completed" ||
-        !["ready", "failed"].includes(event.attributes?.status)) continue;
-    const serialized = JSON.stringify(event);
-    return [{
+        !["ready", "failed"].includes(event.attributes?.status)) return;
+    latest = {
       source_path: sourcePath,
       evidence_kind: "telemetry_event",
-      line: index + 1,
-      sha256: crypto.createHash("sha256").update(serialized).digest("hex"),
+      line: index,
+      sha256: crypto.createHash("sha256").update(JSON.stringify(event)).digest("hex"),
       anchor: "codegraph",
       topic: "availability",
       value: event.attributes.status === "ready" ? "positive" : "negative",
-    }];
-  }
-  return [];
+    };
+  });
+  return latest ? [latest] : [];
 }
 
 function resolveKnownSourcePath(root, sourcePath, targetPath, knownPaths) {
@@ -1172,13 +1177,20 @@ function analyzeImpact(projectRoot, relativePath) {
     if (verifiedSources.has(sourcePath)) return;
     const source = sourceNodes.get(sourcePath);
     if (!source) return;
-    const absolute = assertSafeProjectPath(root, sourcePath, "Impact source");
-    if (!fs.statSync(absolute).isFile()) throw new Error(`Impact source is not a file: ${sourcePath}`);
-    if (source.sha256) {
-      const digest = crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex");
-      if (digest !== source.sha256) {
-        throw new Error(`Source changed after sync; run mcpee sync before impact analysis: ${sourcePath}`);
+    try {
+      const absolute = assertSafeProjectPath(root, sourcePath, "Impact source");
+      if (!fs.statSync(absolute).isFile()) throw new Error(`Impact source is not a file: ${sourcePath}`);
+      if (source.sha256) {
+        const digest = crypto.createHash("sha256").update(fs.readFileSync(absolute)).digest("hex");
+        if (digest !== source.sha256) {
+          throw Object.assign(new Error(`Source changed after sync; run mcpee sync before impact analysis: ${sourcePath}`),
+            { code: "MCPEE_IMPACT_SOURCE_STALE", source_path: sourcePath });
+        }
       }
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      throw Object.assign(new Error(`Impact source path does not exist: ${sourcePath}`),
+        { code: "MCPEE_IMPACT_SOURCE_STALE", source_path: sourcePath });
     }
     verifiedSources.add(sourcePath);
   };
@@ -1249,8 +1261,9 @@ function analyzeImpact(projectRoot, relativePath) {
   };
 }
 
-function analyzeImpacts(projectRoot, relativePaths) {
+function analyzeImpacts(projectRoot, relativePaths, { optionalPaths = [] } = {}) {
   if (!Array.isArray(relativePaths)) throw new Error("Impact preflight paths must be an array.");
+  if (!Array.isArray(optionalPaths)) throw new Error("Optional impact paths must be an array.");
   const graphPath = path.join(path.resolve(projectRoot), GRAPH_PATH);
   if (!fs.existsSync(graphPath)) {
     return { status: "unavailable", reason: "Unified graph is missing; run mcpee sync first.", targets: [], unindexed: [] };
@@ -1263,13 +1276,24 @@ function analyzeImpacts(projectRoot, relativePaths) {
     .filter((node) => node.type === "source" && typeof node.source_path === "string")
     .map((node) => node.source_path));
   const paths = [...new Set(relativePaths)];
+  const optional = new Set(optionalPaths);
   const unindexed = paths.filter((sourcePath) => !indexedPaths.has(sourcePath));
-  const targets = paths.filter((sourcePath) => indexedPaths.has(sourcePath))
-    .map((sourcePath) => analyzeImpact(projectRoot, sourcePath));
-  const status = targets.length === 0 ? "unavailable" : unindexed.length ? "partial" : "ready";
+  const targets = [];
+  const stale = [];
+  for (const sourcePath of paths.filter((item) => indexedPaths.has(item))) {
+    try {
+      targets.push(analyzeImpact(projectRoot, sourcePath));
+    } catch (error) {
+      if (!optional.has(sourcePath) || error.code !== "MCPEE_IMPACT_SOURCE_STALE") throw error;
+      stale.push({ target: sourcePath, source_path: error.source_path, reason: error.message });
+    }
+  }
+  const status = targets.length === 0 ? "unavailable" : unindexed.length || stale.length ? "partial" : "ready";
   return {
     status,
-    ...(status === "unavailable"
+    ...(stale.length
+      ? { reason: "Automatic impact evidence is stale; run mcpee sync to restore complete evidence.", stale_sources: stale }
+      : status === "unavailable"
       ? { reason: "No indexed evidence source is available for impact analysis." }
       : status === "partial"
         ? { reason: "Some evidence sources are not indexed; state-changing actions must wait for mcpee sync." }

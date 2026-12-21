@@ -75,6 +75,22 @@ function addMemory(projectRoot, { kind, text, sources = [], expectedSources = []
   return entry;
 }
 
+function removeMemory(projectRoot, id) {
+  if (typeof id !== "string" || !id.trim()) throw new Error("Memory entry id must not be empty");
+  const entries = listMemory(projectRoot);
+  if (!entries.some((entry) => entry.id === id)) throw new Error(`Memory entry not found: ${id}`);
+  const removal = {
+    schema_version: 1,
+    action: "deleted",
+    id,
+    deleted_at: new Date().toISOString(),
+  };
+  const destination = path.join(projectRoot, MEMORY_FILE);
+  fs.appendFileSync(destination, `${JSON.stringify(removal)}\n`, "utf8");
+  recordEvent(projectRoot, { event_name: "memory.entry_removed", attributes: {} });
+  return removal;
+}
+
 function searchMemory(projectRoot, query, limit = 10) {
   if (typeof query !== "string" || query.trim().length === 0) throw new Error("Memory search query must not be empty");
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("Memory search limit must be an integer between 1 and 100");
@@ -121,20 +137,32 @@ function listMemory(projectRoot, kind) {
   }
   const source = path.join(projectRoot, MEMORY_FILE);
   if (!fs.existsSync(source)) return [];
-  return fs.readFileSync(source, "utf8").split(/\r?\n/).flatMap((line, index) => {
-    if (!line.trim()) return [];
+  const entries = new Map();
+  const removed = new Set();
+  fs.readFileSync(source, "utf8").split(/\r?\n/).forEach((line, index) => {
+    if (!line.trim()) return;
     let entry;
     try {
       entry = JSON.parse(line);
     } catch (error) {
       throw new Error(`Corrupt memory JSONL at ${source}:${index + 1}: ${error.message}`);
     }
-    if (entry.schema_version !== 1 || typeof entry.id !== "string" ||
-        !MEMORY_KINDS.has(entry.kind) || typeof entry.text !== "string") {
+    if (entry.schema_version === 1 && entry.action === "deleted") {
+      if (typeof entry.id !== "string" || typeof entry.deleted_at !== "string" ||
+          !entries.has(entry.id) || removed.has(entry.id)) {
+        throw new Error(`Invalid memory record at ${source}:${index + 1}`);
+      }
+      entries.delete(entry.id);
+      removed.add(entry.id);
+      return;
+    }
+    if (entry.schema_version !== 1 || typeof entry.id !== "string" || entries.has(entry.id) ||
+        removed.has(entry.id) || !MEMORY_KINDS.has(entry.kind) || typeof entry.text !== "string") {
       throw new Error(`Invalid memory record at ${source}:${index + 1}`);
     }
-    return !kind || entry.kind === kind ? [entry] : [];
+    entries.set(entry.id, entry);
   });
+  return [...entries.values()].filter((entry) => !kind || entry.kind === kind);
 }
 
-module.exports = { MEMORY_FILE, MEMORY_KINDS, addMemory, listMemory, searchMemory, sourceEvidence };
+module.exports = { MEMORY_FILE, MEMORY_KINDS, addMemory, listMemory, removeMemory, searchMemory, sourceEvidence };

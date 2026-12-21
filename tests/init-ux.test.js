@@ -257,6 +257,33 @@ test("brownfield init automatically invokes proposal authoring once after local 
   }
 });
 
+test("greenfield init does not author brownfield without product code", () => {
+  const cli = path.resolve(__dirname, "../packages/cli/src/cli");
+  const tools = path.resolve(__dirname, "../packages/tool-manager/src/tools");
+  const graph = path.resolve(__dirname, "../packages/knowledge-engine/src/codegraph");
+  const authoring = path.resolve(__dirname, "../packages/spec-engine/src/brownfield-authoring");
+  const result = spawnSync(process.execPath, ["-e", `
+    const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),'mcpee-init-greenfield-'));
+    fs.writeFileSync(path.join(root,'mcpee.config.yml'),"project:\\n  mode: brownfield\\n");
+    require(${JSON.stringify(tools)}).installCatalogTools=async()=>({results:[]});
+    require(${JSON.stringify(graph)}).updateCodeGraph=()=>({status:'ready',operation:'fixture',summary:{},mcp:{status:'unchanged',file:'.mcp.json'}});
+    require(${JSON.stringify(authoring)}).authorBrownfield=()=>{throw new Error('brownfield authoring must not run')};
+    require(${JSON.stringify(cli)}).run(['init','--project',root,'--skip-tool-install','--embeddings','none'])
+      .then(code=>{
+        assert.equal(code,0);
+        assert.equal(fs.existsSync(path.join(root,'docs/generated/specification-evidence')),false);
+        assert.ok(fs.existsSync(path.join(root,'.mcpee/indexes/knowledge-index.json')));
+      }).catch(error=>{console.error(error);process.exitCode=1;})
+      .finally(()=>fs.rmSync(root,{recursive:true,force:true}));
+  `], { encoding: "utf8", timeout: 60000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /project.mode is ignored for startup; detected greenfield/);
+  assert.match(result.stdout, /discovery skipped for greenfield startup/);
+  assert.match(result.stdout, /SETUP COMPLETE - required tools and indexes are ready; no brownfield proposals were authored/);
+  assert.doesNotMatch(result.stdout, /Brownfield authoring scopes:|Brownfield complete:/);
+});
+
 test("prepare-only brownfield init prepares source-bound scopes without paid authoring", () => {
   const cli = path.resolve(__dirname, "../packages/cli/src/cli");
   const tools = path.resolve(__dirname, "../packages/tool-manager/src/tools");
@@ -295,6 +322,6 @@ test("prepare-only brownfield init prepares source-bound scopes without paid aut
   `], { encoding: "utf8", timeout: 60_000 });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Brownfield authoring scopes: planned/);
-  assert.match(result.stdout, /Run mcpee brownfield to complete authoring/);
+  assert.match(result.stdout, /Run mcpee init without --prepare-only to complete startup/);
   assert.match(result.stdout, /LOCAL PREPARATION COMPLETE/);
 });

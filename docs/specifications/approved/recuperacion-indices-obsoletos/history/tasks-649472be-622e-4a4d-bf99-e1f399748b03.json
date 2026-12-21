@@ -1,0 +1,20 @@
+{
+  "generated_by": "mcpee",
+  "stage": "tasks",
+  "reviewer": "MCPEE automated validation",
+  "sha256": "7a3b0f1df44ff45774373e484f24fb8738a4ed96466967fdc730d82ea89848e7",
+  "approved_at": "2026-12-02T17:53:33.547Z",
+  "validation_source": "mcpee-automatic",
+  "specification_sha256": "abe1b09ddddf59d2a956a3ae11068e382141eaec6b05546646fb82907d812dab",
+  "plan_sha256": "acf032349f8eafb7b74e30befb9eba6fc3813ae4505d3cd8bb435abc173f4db9",
+  "artifacts": [
+    {
+      "path": "docs/specifications/approved/recuperacion-indices-obsoletos/tasks.md",
+      "content": "# Corregir evidencia automatica obsoleta\n\n[Canonical specification](spec.md)\n[Validated technical plan](plan.md)\n\nValidation authorizes phase progression, not product acceptance or execution of risky commands.\n\n## Dependency-ordered work\n\n- [ ] **TASK-001**: Excluir artefactos .next y distinguir evidencia automatica obsoleta de objetivos explicitamente solicitados. | Cases: [UC-001](continuar-con-indice-obsoleto.md) | Paths: packages/source-engine/src/sync.js, packages/routing-engine/src/route.js, packages/knowledge-engine/src/unified.js, tests/source-sync-optimization.test.js, tests/workflow-catalog-routing.test.js | Depends on: none | Checks: CHECK-001\n- [ ] **TASK-002**: Documentar la exclusion y la informacion de evidencia obsoleta. | Kind: documentation | Related cases (traceability only): [UC-001](continuar-con-indice-obsoleto.md) | Paths: docs/KNOWLEDGE.md | Depends on: TASK-001 | Checks: CHECK-001\n\n## Open decisions\n\n"
+    },
+    {
+      "path": "docs/specifications/approved/recuperacion-indices-obsoletos/tasks.json",
+      "content": "{\n  \"title\": \"Corregir evidencia automatica obsoleta\",\n  \"specification_sha256\": \"abe1b09ddddf59d2a956a3ae11068e382141eaec6b05546646fb82907d812dab\",\n  \"plan_sha256\": \"acf032349f8eafb7b74e30befb9eba6fc3813ae4505d3cd8bb435abc173f4db9\",\n  \"tasks\": [\n    {\n      \"id\": \"TASK-001\",\n      \"description\": \"Excluir artefactos .next y distinguir evidencia automatica obsoleta de objetivos explicitamente solicitados.\",\n      \"use_cases\": [\n        \"UC-001\"\n      ],\n      \"paths\": [\n        \"packages/source-engine/src/sync.js\",\n        \"packages/routing-engine/src/route.js\",\n        \"packages/knowledge-engine/src/unified.js\",\n        \"tests/source-sync-optimization.test.js\",\n        \"tests/workflow-catalog-routing.test.js\"\n      ],\n      \"depends_on\": [],\n      \"checks\": [\n        \"CHECK-001\"\n      ]\n    },\n    {\n      \"id\": \"TASK-002\",\n      \"description\": \"Documentar la exclusion y la informacion de evidencia obsoleta.\",\n      \"kind\": \"documentation\",\n      \"use_cases\": [\n        \"UC-001\"\n      ],\n      \"paths\": [\n        \"docs/KNOWLEDGE.md\"\n      ],\n      \"depends_on\": [\n        \"TASK-001\"\n      ],\n      \"checks\": [\n        \"CHECK-001\"\n      ]\n    }\n  ],\n  \"open_questions\": []\n}\n"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "generated_by": "mcpee",
+  "stage": "plan",
+  "reviewer": "MCPEE automated validation",
+  "sha256": "051a54c166148c2c6934c0bff3a9aee24fdda165678bd92df3e7d4c644bade2f",
+  "approved_at": "2026-12-02T11:30:51.030Z",
+  "validation_source": "mcpee-automatic",
+  "specification_sha256": "419e316bef9fc83720898ce58ff6d730ba53e7f6dd2946e54e524fa5ce7140b0",
+  "artifacts": [
+    {
+      "path": "docs/specifications/approved/recuperacion-mcpee/plan.md",
+      "content": "# Recuperacion local del transporte MCPEE\n\n[Canonical specification](spec.md)\n\nValidation authorizes phase progression, not product acceptance or execution of risky commands.\n\n## Design\n\n### DESIGN-001\nActualizar las instrucciones generadas para ofrecer una alternativa local explicita con proyecto y aprobaciones verificables, sin omitir los controles.\nUse cases: [UC-001](continuar-ejecucion-local.md)\nPaths: packages/copilot-renderer/src/render.js, tests/project.test.js, docs/COPILOT-EXECUTION.md\n\n## Verification\n\n- **CHECK-001** (automated): `node --test tests/project.test.js` — Las instrucciones generadas incluyen una recuperacion local segura y conservan sus controles.\n\n## Risks\n\n\n## Open decisions\n\n"
+    },
+    {
+      "path": "docs/specifications/approved/recuperacion-mcpee/plan.json",
+      "content": "{\n  \"title\": \"Recuperacion local del transporte MCPEE\",\n  \"specification_sha256\": \"419e316bef9fc83720898ce58ff6d730ba53e7f6dd2946e54e524fa5ce7140b0\",\n  \"design\": [\n    {\n      \"id\": \"DESIGN-001\",\n      \"description\": \"Actualizar las instrucciones generadas para ofrecer una alternativa local explicita con proyecto y aprobaciones verificables, sin omitir los controles.\",\n      \"use_cases\": [\n        \"UC-001\"\n      ],\n      \"paths\": [\n        \"packages/copilot-renderer/src/render.js\",\n        \"tests/project.test.js\",\n        \"docs/COPILOT-EXECUTION.md\"\n      ]\n    }\n  ],\n  \"checks\": [\n    {\n      \"id\": \"CHECK-001\",\n      \"command\": \"node --test tests/project.test.js\",\n      \"expected\": \"Las instrucciones generadas incluyen una recuperacion local segura y conservan sus controles.\",\n      \"kind\": \"automated\"\n    }\n  ],\n  \"risks\": [],\n  \"open_questions\": []\n}\n"
+    }
+  ]
+}

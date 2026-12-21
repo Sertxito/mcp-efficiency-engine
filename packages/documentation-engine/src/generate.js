@@ -297,4 +297,9 @@ function generateProjectDocumentation(projectRoot) {
   return { counts, files: OUTPUTS, workspace };
 }
 
-module.exports = { generateProjectDocumentation, OUTPUTS, GENERATED_MARKER };
+function refreshSourceCatalog(projectRoot) {
+  const root = path.resolve(projectRoot);
+  return { path: OUTPUTS[1], status: writeOwned(root, OUTPUTS[1], sourceCatalog(resolveManifest(root).sources)) };
+}
+
+module.exports = { generateProjectDocumentation, refreshSourceCatalog, OUTPUTS, GENERATED_MARKER };
