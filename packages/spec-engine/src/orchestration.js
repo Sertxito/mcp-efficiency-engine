@@ -44,7 +44,8 @@ async function runSpecificationLifecycle(root, { slug, task, through, execute })
         throw new Error("Lifecycle cannot overwrite an existing manual draft; reconcile its canonical specification first.");
       }
       const status = present ? featureStatus(root, slug) : null;
-      if (status && status.specification_approved && (through === "tasks" && status.reviews.tasks.approved ||
+      if (status && !status.pending_decisions && !status.unreconciled_decisions &&
+          status.specification_approved && (through === "tasks" && status.reviews.tasks.approved ||
           through === "verification" && status.implementation_verified)) {
         record.status = "completed";
         break;
@@ -85,8 +86,9 @@ async function runSpecificationLifecycle(root, { slug, task, through, execute })
     }
     if (record.status === "running") {
       const status = featureStatus(root, slug);
-      record.status = through === "tasks" ? status.specification_approved && status.reviews.tasks.approved ? "completed" : "blocked"
-        : status.implementation_verified ? "completed" : "blocked";
+      record.status = status.pending_decisions || status.unreconciled_decisions ? "blocked"
+        : through === "tasks" ? status.specification_approved && status.reviews.tasks.approved ? "completed" : "blocked"
+          : status.implementation_verified ? "completed" : "blocked";
       if (record.status === "blocked") record.reason = `Lifecycle endpoint not verified; next action is ${status.next}.`;
     }
   } catch (error) {

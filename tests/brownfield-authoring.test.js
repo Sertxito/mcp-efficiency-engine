@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -93,6 +94,118 @@ test("complete brownfield combines code with original documentation and produces
   assert.equal(resumed.concurrency, 0);
   assert.equal(resumed.pending_authoring_units, 0);
   assert.ok(resumed.scopes.every(scope => scope.status === "preserved-current"));
+});
+
+test("incremental authoring proposes only changed sources and preserves existing specifications", async t => {
+  const root = fixture(t);
+  const initial = await authorBrownfield(root, { authorized: true, execute: executor(root, []) });
+  assert.equal(initial.status, "completed");
+  const before = listFeatures(root);
+  const prior = before.find(feature => {
+    const manifest = require("../packages/spec-engine/src/lifecycle").readFeature(root, feature.id).manifest;
+    return manifest.sources.some(source => (source.original_path || source.path) === "src/orders.js");
+  });
+  assert.ok(prior);
+  const original = fs.readFileSync(path.join(root, prior.path));
+  fs.appendFileSync(path.join(root, "src/orders.js"), "// Updated behavior needs review.\n");
+  syncProject(root, { tools: [], graphify: { installed: false } });
+  let requests = 0;
+  const denied = await authorBrownfield(root, {
+    authorized: true, incremental: true, concurrency: 1,
+    authorizeScope: async () => { requests++; return false; },
+    execute: () => assert.fail("Denied transfer must not start a model session."),
+  });
+  assert.equal(denied.status, "partial");
+  assert.equal(denied.exitCode, 1);
+  assert.equal(requests, 1);
+  assert.deepEqual(fs.readFileSync(path.join(root, prior.path)), original);
+  await assert.rejects(() => authorBrownfield(root, {
+    authorized: true, incremental: true, concurrency: 1,
+    authorizeScope: async () => {
+      fs.appendFileSync(path.join(root, prior.path), "\nOwner edit during approval.\n");
+      return true;
+    },
+    execute: () => assert.fail("Changed specification context must not be sent after approval."),
+  }), /unvalidated edits|changed.*review/i);
+  fs.writeFileSync(path.join(root, prior.path), original);
+  await assert.rejects(() => authorBrownfield(root, {
+    authorized: true, incremental: true, concurrency: 1,
+    authorizeScope: async () => {
+      fs.appendFileSync(path.join(root, "src/orders.js"), "// Changed while waiting for approval.\n");
+      return true;
+    },
+    execute: () => assert.fail("Changed sources must not be sent after approval."),
+  }), /changed after sync|changed.*review/i);
+  syncProject(root, { tools: [], graphify: { installed: false } });
+  const calls = [];
+  const result = await authorBrownfield(root, {
+    authorized: true, incremental: true, authorizeScope: async () => true,
+    execute: executor(root, calls, scope => `updated-${scope.domain}`),
+  });
+  assert.equal(result.status, "completed", JSON.stringify(result.scopes));
+  assert.equal(calls.length, 1, JSON.stringify(result.scopes));
+  assert.deepEqual(result.scopes[0].primary_sources, ["src/orders.js"]);
+  const next = listFeatures(root).find(feature => !before.some(item => item.id === feature.id));
+  assert.ok(next);
+  assert.equal(next.document_state, "proposed");
+  assert.equal(next.authoritative, false);
+  assert.ok(require("../packages/spec-engine/src/lifecycle").readFeature(root, next.id)
+    .manifest.authoring_scope.predecessors.includes(prior.id));
+  assert.deepEqual(fs.readFileSync(path.join(root, prior.path)), original);
+  const again = await authorBrownfield(root, {
+    authorized: true, incremental: true, execute: () => assert.fail("Unchanged changes must not be authored twice."),
+  });
+  assert.equal(again.status, "completed");
+  assert.equal(again.scopes.length, 0);
+  fs.appendFileSync(path.join(root, "src/orders.js"), "// Another change.\n");
+  fs.appendFileSync(path.join(root, "src/modules/stock/list.js"), "// Stock change.\n");
+  syncProject(root, { tools: [], graphify: { installed: false } });
+  let batchRequests = 0;
+  const stopped = await authorBrownfield(root, {
+    authorized: true, incremental: true, authorizeScope: async () => { batchRequests++; return false; },
+    execute: () => assert.fail("A denied batch must not start a model session."),
+  });
+  assert.equal(stopped.status, "partial");
+  assert.equal(batchRequests, 1);
+  assert.equal(stopped.scopes.filter(scope => scope.status === "pending").length, 1);
+  const secondCalls = [];
+  const second = await authorBrownfield(root, {
+    authorized: true, incremental: true, concurrency: 1, authorizeScope: async () => true,
+    execute: executor(root, secondCalls, scope => `revision-${scope.domain}`),
+  });
+  assert.equal(second.status, "completed", JSON.stringify(second.scopes));
+  assert.equal(secondCalls.length, 2);
+  assert.deepEqual(second.scopes.flatMap(scope => scope.primary_sources).sort(),
+    ["src/modules/stock/list.js", "src/orders.js"]);
+  fs.unlinkSync(path.join(root, "src/orders.js"));
+  syncProject(root, { tools: [], graphify: { installed: false } });
+  const removed = await authorBrownfield(root, {
+    authorized: true, incremental: true, execute: () => assert.fail("Removed sources require explicit review."),
+  });
+  assert.equal(removed.status, "blocked");
+  assert.ok(removed.blocked_sources.some(source => source.path === "src/orders.js" && source.reason === "source-removed"));
+});
+
+test("incremental authoring completes multiple bounded ranges of the same source", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-incremental-ranges-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  initializeProject(root);
+  fs.writeFileSync(path.join(root, "knowledge/sources/business/orders.md"),
+    `# Orders\n${"Visitors can view published orders.\n".repeat(900)}`);
+  syncProject(root, { tools: [], graphify: { installed: false } });
+  const calls = [];
+  const names = ["orders-summary", "orders-detail", "orders-history"];
+  const result = await authorBrownfield(root, {
+    authorized: true, incremental: true, concurrency: 1, authorizeScope: async () => true,
+    execute: executor(root, calls, () => names[calls.length - 1]),
+  });
+  assert.equal(result.status, "completed", JSON.stringify(result.scopes));
+  assert.ok(calls.length >= 2);
+  const again = await authorBrownfield(root, {
+    authorized: true, incremental: true, execute: () => assert.fail("Covered ranges must not be authored twice."),
+  });
+  assert.equal(again.status, "completed");
+  assert.equal(again.scopes.length, 0);
 });
 
 test("automatic concurrency scales with remaining authoring work, never above ten", () => {
@@ -196,7 +309,22 @@ test("original document context is stable when generated specifications dominate
   const index = JSON.parse(fs.readFileSync(filename, "utf8"));
   for (let i = 0; i < 110; i++) {
     const id = `generated-${i}`;
-    index.documents.push({ source_id: id, source_path: `docs/specifications/proposed/feature-${i}/spec.md` });
+    const sourcePath = `docs/specifications/proposed/feature-${i}/spec.md`;
+    const sourceFile = path.join(root, ...sourcePath.split("/"));
+    fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+    fs.writeFileSync(sourceFile, `# Generated feature ${i}\nOrders and payments.\n`);
+    const stat = fs.statSync(sourceFile, { bigint: true });
+    index.documents.push({
+      source_id: id,
+      source_path: sourcePath,
+      file_name: "spec.md",
+      modified_at: stat.mtime.toISOString(),
+      size_bytes: Number(stat.size),
+      mtime_ns: stat.mtimeNs.toString(),
+      ctime_ns: stat.ctimeNs.toString(),
+      normalized_path: `knowledge/normalized/${id}.md`,
+      sha256: crypto.createHash("sha256").update(fs.readFileSync(sourceFile)).digest("hex"),
+    });
     for (const term of ["orders", "payments"]) {
       index.postings[term] ||= [];
       index.postings[term].push({ source_id: id, frequency: 100000 });

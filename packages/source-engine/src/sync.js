@@ -11,10 +11,11 @@ const { buildUnifiedGraph } = require("../../knowledge-engine/src/unified");
 const { updateGraphifyGraph } = require("../../knowledge-engine/src/graphify");
 const { discoverBrownfieldSpec, isScaffolding } = require("../../spec-engine/src/brownfield");
 const { canonicalArtifacts } = require("../../spec-engine/src/lifecycle");
+const { isCurrentSourceDocument } = require("./source-freshness");
 
 const PROCESSOR_CATALOG_PATH = path.join(__dirname, "../../../catalog/source-processors/processors.json");
 const DEFAULT_IGNORES = new Set([
-  ".git", ".mcpee", "node_modules", "vendor", "dist", "build", "coverage",
+  ".git", ".mcpee", ".next", "node_modules", "vendor", "dist", "build", "coverage",
   ".venv", "venv", "__pycache__", "bin", "obj",
   "knowledge/normalized", "knowledge/extracted", "knowledge/traceability",
   "knowledge/generated", "docs/generated",
@@ -97,6 +98,15 @@ function parseConfig(projectRoot) {
       continue;
     }
     const keyMatch = line.match(/^\s{2}([A-Za-z][\w-]*):\s*(.*?)\s*$/);
+    if (section === "project" && keyMatch?.[1] === "mode") {
+      if (config.projectMode !== undefined) throw new Error("Duplicate project.mode in mcpee.config.yml.");
+      const mode = keyMatch[2].replace(/\s+#.*$/, "").replace(/^(['"])(.*)\1$/, "$2");
+      if (!["greenfield", "brownfield"].includes(mode)) {
+        throw new Error("project.mode must be greenfield or brownfield in mcpee.config.yml.");
+      }
+      config.projectMode = mode;
+      continue;
+    }
     if (section === "host" && keyMatch?.[1] === "githubAccount") {
       if (config.githubAccount !== undefined) throw new Error("Duplicate host.githubAccount in mcpee.config.yml.");
       const account = keyMatch[2].replace(/\s+#.*$/, "").replace(/^(['"])(.*)\1$/, "$2");
@@ -124,19 +134,28 @@ function parseConfig(projectRoot) {
   return {
     sourceRoots: config.sourceRoots.length ? config.sourceRoots : defaults.sourceRoots,
     ignore: [...DEFAULT_IGNORES, ...config.ignore],
+    ...(config.projectMode ? { projectMode: config.projectMode } : {}),
     ...(config.githubAccount ? { githubAccount: config.githubAccount } : {}),
   };
 }
 
+function compileIgnorePatterns(patterns) {
+  return patterns.map((pattern) => {
+    const normalized = pattern.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
+    const regex = normalized.includes("*")
+      ? new RegExp(`^${normalized.split("*").map((part) =>
+        part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}(?:/.*)?$`)
+      : null;
+    return { normalized, regex };
+  });
+}
+
 function matchesIgnore(relative, name, patterns) {
   const segments = relative.split("/");
-  for (const pattern of patterns) {
-    const normalized = pattern.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
+  for (const { normalized, regex } of patterns) {
     if (!normalized) continue;
     if (!normalized.includes("/") && segments.includes(normalized)) return true;
-    if (normalized.includes("*")) {
-      const regex = new RegExp(`^${normalized.split("*").map((part) =>
-        part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}(?:/.*)?$`);
+    if (regex) {
       if (regex.test(relative) || regex.test(name)) return true;
     } else if (relative === normalized || relative.startsWith(`${normalized}/`)) {
       return true;
@@ -406,36 +425,43 @@ function derivedArtifactsAreCurrent(projectRoot, source, previous, digest, paths
     [paths.extracted_path, "extracted"],
     [paths.traceability_path, "traceability"],
   ];
+  const contents = [];
+  const parsed = [];
   for (const [relative, kind] of files) {
     const absolute = path.join(projectRoot, relative);
     assertNoSymlinkAncestors(projectRoot, absolute);
-    if (!fs.existsSync(absolute) || !isOwnedOutput(absolute, kind)) return false;
+    if (!fs.existsSync(absolute)) return false;
+    const text = fs.readFileSync(absolute, "utf8");
+    if (kind === "normalized" && !text.startsWith(GENERATED_MARKER)) return false;
+    if (kind !== "normalized") {
+      let value;
+      try {
+        value = JSON.parse(text);
+      } catch (error) {
+        if (error instanceof SyntaxError) return false;
+        throw error;
+      }
+      if (!value || value.generated_by !== "mcpee") return false;
+      parsed.push(value);
+    }
+    contents.push(text);
   }
-  const normalized = fs.readFileSync(path.join(projectRoot, paths.normalized_path), "utf8");
+  const [normalized, extractedText] = contents;
   if (source.processor === "office-documents" && normalized.includes("\uFFFD")) return false;
-  const extractedText = fs.readFileSync(path.join(projectRoot, paths.extracted_path), "utf8");
-  const traceabilityText = fs.readFileSync(path.join(projectRoot, paths.traceability_path), "utf8");
-  let metadata;
-  let traceability;
-  try {
-    metadata = JSON.parse(extractedText);
-    traceability = JSON.parse(traceabilityText);
-  } catch (error) {
-    if (error instanceof SyntaxError) return false;
-    throw error;
-  }
+  const [metadata, traceability] = parsed;
+  const normalizedDigest = sha256(normalized);
   return metadata.generated_by === "mcpee" &&
     metadata.source_path === source.path &&
     metadata.category === source.category &&
     metadata.processor === source.processor &&
     (!["source-code", "tests"].includes(source.category) || metadata.symbol_extraction_version === 2) &&
     metadata.sha256 === digest &&
-    metadata.normalized_sha256 === sha256(normalized) &&
+    metadata.normalized_sha256 === normalizedDigest &&
     traceability.generated_by === "mcpee" &&
     traceability.source?.path === source.path &&
     traceability.source?.sha256 === digest &&
     traceability.derived?.normalized === paths.normalized_path &&
-    traceability.derived?.normalized_sha256 === sha256(normalized) &&
+    traceability.derived?.normalized_sha256 === normalizedDigest &&
     traceability.derived?.extracted === paths.extracted_path &&
     traceability.derived?.extracted_sha256 === sha256(extractedText);
 }
@@ -468,6 +494,7 @@ function cleanupStaleArtifacts(projectRoot, previousSources, currentPaths) {
 function collectSources(projectRoot, config) {
   const sources = new Map();
   const project = path.resolve(projectRoot);
+  const ignorePatterns = compileIgnorePatterns(config.ignore);
   const canonical = canonicalArtifacts(projectRoot);
   const canonicalPaths = new Set(canonical.map((artifact) => artifact.path));
   for (const configuredRoot of config.sourceRoots) {
@@ -483,11 +510,11 @@ function collectSources(projectRoot, config) {
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
         const absolute = path.join(directory, entry.name);
         const relative = relativePath(project, absolute);
-        if (matchesIgnore(relative, entry.name, config.ignore)) continue;
+        if (matchesIgnore(relative, entry.name, ignorePatterns)) continue;
         if (entry.isSymbolicLink()) continue;
         if (["docs/README.md", "docs/MCPEE.md"].includes(relative) && isScaffolding(project, relative)) continue;
-        if ((relative.startsWith("specs/") || relative.startsWith("docs/specifications/")) && isScaffolding(project, relative) &&
-            !canonicalPaths.has(relative) && !entry.isDirectory()) continue;
+        if ((relative.startsWith("specs/") || relative.startsWith("docs/specifications/")) &&
+            !entry.isDirectory() && !canonicalPaths.has(relative) && isScaffolding(project, relative)) continue;
         if (/^(?:specs\/[^/]+|docs\/specifications\/(?:proposed|reviewed|approved)\/[^/]+)\/(?:reviews|history)(?:\/|$)/.test(relative)) continue;
         if (entry.isDirectory()) {
           visit(absolute);
@@ -496,14 +523,16 @@ function collectSources(projectRoot, config) {
         if (!entry.isFile() || SECRET_FILE.test(relative) || PRIVATE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
         const category = classifySource(relative);
         if (category === "unknown") continue;
-        const stat = fs.statSync(absolute);
+        const stat = fs.statSync(absolute, { bigint: true });
         sources.set(relative, {
           path: relative,
           category,
           processor: DOCUMENT_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
             ? processorFor("office-documents") : processorFor(category),
-          size_bytes: stat.size,
+          size_bytes: Number(stat.size),
           modified_at: stat.mtime.toISOString(),
+          mtime_ns: stat.mtimeNs.toString(),
+          ctime_ns: stat.ctimeNs.toString(),
         });
       }
     }
@@ -512,10 +541,11 @@ function collectSources(projectRoot, config) {
   for (const artifact of canonical) {
     const absolute = path.join(project, artifact.path);
     assertNoSymlinkAncestors(project, absolute);
-    const stat = fs.statSync(absolute);
+    const stat = fs.statSync(absolute, { bigint: true });
     sources.set(artifact.path, { ...artifact, category: "documentation",
-      processor: processorFor("documentation"), size_bytes: stat.size,
-      modified_at: stat.mtime.toISOString() });
+      processor: processorFor("documentation"), size_bytes: Number(stat.size),
+      modified_at: stat.mtime.toISOString(), mtime_ns: stat.mtimeNs.toString(),
+      ctime_ns: stat.ctimeNs.toString() });
   }
   return [...sources.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
@@ -690,11 +720,15 @@ function buildLexicalIndex(projectRoot, processed) {
     const absolute = path.join(projectRoot, source.normalized_path);
     if (!fs.existsSync(absolute)) continue;
     const terms = tokenTerms(fs.readFileSync(absolute, "utf8"));
+    const sourceId = stableId(source.path);
     documents.push({
-      source_id: stableId(source.path),
+      source_id: sourceId,
       source_path: source.path,
       file_name: path.posix.basename(source.path),
       modified_at: source.modified_at || null,
+      size_bytes: source.size_bytes,
+      mtime_ns: source.mtime_ns,
+      ctime_ns: source.ctime_ns,
       normalized_path: source.normalized_path,
       sha256: source.sha256,
       ...(source.authority ? { authority: source.authority, feature: source.feature,
@@ -702,7 +736,7 @@ function buildLexicalIndex(projectRoot, processed) {
     });
     for (const [term, frequency] of terms) {
       if (!postings[term]) postings[term] = [];
-      postings[term].push({ source_id: stableId(source.path), frequency });
+      postings[term].push({ source_id: sourceId, frequency });
     }
   }
   return {
@@ -785,8 +819,11 @@ function syncProject(projectRoot, options = {}) {
     (Array.isArray(options.tools)
       ? { installed: options.tools.some((tool) => tool.id === "graphify" && tool.invokable) }
       : {});
-  const graphify = updateGraphifyGraph(root, graphifyOptions);
-  const catalog = renderCatalog(root);
+  const graphify = options.updateGraphify === false
+    ? { status: "not-requested" } : updateGraphifyGraph(root, graphifyOptions);
+  const catalog = options.renderCatalog === false
+    ? { status: "not-requested", counts: { created: 0, updated: 0, unchanged: 0, preserved: 0, removed: 0 } }
+    : renderCatalog(root);
   const documentation = options.generateDocumentation === false
     ? { counts: { written: 0, preserved: 0, unchanged: 0 }, files: [] }
     : generateProjectDocumentation(root);
@@ -804,6 +841,7 @@ function syncProject(projectRoot, options = {}) {
       graphify_status: graphify.status,
       graphify_nodes: graphify.node_count || 0,
       graphify_edges: graphify.edge_count || 0,
+      catalog_status: catalog.status || "completed",
       catalog_created: catalog.counts.created,
       catalog_updated: catalog.counts.updated,
       catalog_preserved: catalog.counts.preserved,
@@ -851,9 +889,15 @@ function createKnowledgeSearch(projectRoot, { sourcePaths } = {}) {
     validateSearchQuery(query, limit);
     const terms = tokenTerms(query).map(([term]) => term);
     const scores = new Map();
+    const freshness = new Map();
     for (const term of terms) {
       for (const posting of Object.hasOwn(index.postings, term) ? index.postings[term] : []) {
-        if (!byId.has(posting.source_id)) continue;
+        const document = byId.get(posting.source_id);
+        if (!document) continue;
+        if (!freshness.has(posting.source_id)) {
+          freshness.set(posting.source_id, isCurrentSourceDocument(projectRoot, document));
+        }
+        if (!freshness.get(posting.source_id)) continue;
         scores.set(posting.source_id, (scores.get(posting.source_id) || 0) + posting.frequency);
       }
     }
@@ -912,7 +956,7 @@ function searchKnowledgeVector(projectRoot, query, limit = 10) {
       ...documentsById.get(id),
       score: score / (queryNorm * Math.sqrt(documentNorms.get(id) || 1)),
     }))
-    .filter((result) => result.source_path)
+    .filter((result) => result.source_path && isCurrentSourceDocument(projectRoot, result))
     .sort((left, right) => right.score - left.score || left.source_path.localeCompare(right.source_path))
     .slice(0, limit);
 }

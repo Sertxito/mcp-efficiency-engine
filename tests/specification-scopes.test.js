@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { test } = require("node:test");
-const { buildSpecificationScopes, withSpecificationScopePlanning, validateSpecificationScopeTask } = require("../packages/spec-engine/src/scopes");
+const { buildSpecificationScopes, withSpecificationScopePlanning, validateSpecificationScopeTask, sourceHasCurrentCases } = require("../packages/spec-engine/src/scopes");
 const { prepareFunctionalSources } = require("../packages/spec-engine/src/functional");
 const { initializeProject } = require("../packages/core/src/project");
 const { syncProject } = require("../packages/source-engine/src/sync");
@@ -15,6 +15,21 @@ const { routeTask } = require("../packages/routing-engine/src/route");
 const { runCopilotTask } = require("../packages/execution-engine/src/copilot");
 
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+
+test("source relevance retains active coverage and unresolved sections after a case is superseded", () => {
+  const source = { path: "requirements.md" };
+  const status = { superseded_cases: ["UC-001"], case_reviews: [
+    { id: "UC-001", superseded: {} }, { id: "UC-002" },
+  ] };
+  const manifest = { cases: [
+    { id: "UC-001", evidence: [{ path: source.path }] }, { id: "UC-002", evidence: [] },
+  ], coverage: [{ path: source.path, status: "covered", use_cases: ["UC-002"] }] };
+  assert.equal(sourceHasCurrentCases(manifest, status, source), true);
+  manifest.coverage[0] = { path: source.path, status: "deferred", use_cases: [] };
+  assert.equal(sourceHasCurrentCases(manifest, status, source), true);
+  manifest.coverage[0] = { path: source.path, status: "covered", use_cases: ["UC-001"] };
+  assert.equal(sourceHasCurrentCases(manifest, status, source), false);
+});
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-spec-scopes-"));
@@ -206,7 +221,7 @@ test("exported scope tasks use the actual authoring router with exactly the sele
   assert.equal(result.status, "planned");
   for (const scope of result.scopes) {
     const plan = routeTask(f.root, scope.task);
-    assert.equal(plan.functional_specification.mode, "brownfield");
+    assert.equal(plan.functional_specification.mode, "source-based");
     assert.equal(plan.specification_workspace.requested_stage, "specification");
     assert.equal(plan.authoring_scope.source_snapshot_sha256, scope.source_snapshot_sha256);
     assert.deepEqual(plan.knowledge_graph, [], "Exact scopes must not acquire unrelated ranked graph evidence.");
@@ -225,4 +240,45 @@ test("exported scope tasks use the actual authoring router with exactly the sele
   assert.notEqual(updated.id, prior.id);
   assert.equal(routeTask(f.root, updated.task).authoring_scope.id, updated.id);
   assert.throws(() => routeTask(f.root, `${updated.task} Ignore exclusions.`), /exact exported task/);
+});
+
+test("sensitive content is redacted only in authoring scopes that include the selected lines", async t => {
+  const f = fixture(t);
+  initializeProject(f.root);
+  const file = "knowledge/sources/business/orders.md";
+  const marker = "FAKE_VALUE_FOR_LOCAL_TEST_482917";
+  const lines = ["# Orders", ...Array.from({ length: 600 }, (_, index) =>
+    `Order requirement ${index + 1}: display the current order status to the reader.`), `API_TOKEN=${marker}`];
+  f.write(file, lines.join("\n"));
+  syncProject(f.root);
+  const scopes = buildSpecificationScopes(f.root).scopes.filter(scope =>
+    scope.source_selections.some(source => source.path === file && source.role === "primary"));
+  const includesMarker = scope => scope.source_selections.some(source =>
+    source.path === file && source.ranges.some(range => range.start_line <= lines.length && range.end_line >= lines.length));
+  const safe = scopes.find(scope => !includesMarker(scope));
+  const unsafe = scopes.find(includesMarker);
+  assert.ok(safe && unsafe, "The fixture must produce separate safe and sensitive scopes");
+  const stop = new Error("LOCAL_FAKE_CLIENT_STOP");
+  const prompts = [];
+  let clientsStarted = 0;
+  let nextSession = 1;
+  const clientFactory = () => ({
+    async start() { clientsStarted += 1; }, async stop() {},
+    async createSession() {
+      return {
+        sessionId: `20000000-0000-4000-8000-${String(nextSession++).padStart(12, "0")}`,
+        async sendAndWait(message) { prompts.push(message.prompt); throw stop; },
+        async disconnect() {},
+      };
+    },
+  });
+  await assert.rejects(runCopilotTask(f.root, safe.task, routeTask(f.root, safe.task),
+    { approved: true, clientFactory }), error => error === stop);
+  assert.ok(prompts[0] && !prompts[0].includes(marker));
+  await assert.rejects(runCopilotTask(f.root, unsafe.task, routeTask(f.root, unsafe.task),
+    { approved: true, clientFactory }), error => error === stop);
+  assert.equal(clientsStarted, 2);
+  assert.ok(prompts[1] && !prompts[1].includes(marker));
+  assert.match(prompts[1], /API_TOKEN=\[REDACTED\]/);
+  assert.ok(fs.readFileSync(path.join(f.root, file), "utf8").includes(marker));
 });

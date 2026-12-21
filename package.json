@@ -1,6 +1,6 @@
 {
   "name": "mcp-efficiency-engine",
-  "version": "0.1.48",
+  "version": "0.1.49",
   "description": "Local-first engineering harness platform for GitHub Copilot projects",
   "license": "MIT",
   "type": "commonjs",
@@ -23,6 +23,7 @@
   "files": [
     "agents/",
     "catalog/",
+    "docs/README.md",
     "docs/ARCHITECTURE.md",
     "docs/BOOST-CAPABILITY-COVERAGE.md",
     "docs/BROWNFIELD-SPECS.md",
@@ -37,6 +38,8 @@
     "docs/SPECIALIST-ACCEPTANCE.md",
     "docs/TROUBLESHOOTING.md",
     "docs/RELEASING.md",
+    "docs/specifications/",
+    "knowledge/sources/business/",
     "instructions/",
     "packages/",
     "patterns/",
@@ -94,6 +97,9 @@
   "overrides": {
     "@github/copilot-sdk": {
       "zod": "$zod"
+    },
+    "@modelcontextprotocol/sdk": {
+      "cross-spawn": "7.1.2"
     }
   },
   "allowScripts": {

@@ -1,0 +1,107 @@
+{
+  "language": "es",
+  "title": "Recuperacion de ejecucion MCPEE",
+  "slug": "recuperacion-mcpee",
+  "summary": "Permitir continuar de forma explicita y segura cuando mcpee_run no esta disponible.",
+  "scope": [
+    "Ofrecer una alternativa local para la consulta Git y la ejecucion con CLI cuando falla mcpee_run."
+  ],
+  "non_goals": [
+    "No realizar push ni operaciones destructivas automaticamente.",
+    "No incluir la importacion de borradores ni la optimizacion de sincronizacion."
+  ],
+  "actors": [
+    {
+      "id": "ACT-001",
+      "name": "Persona usuaria",
+      "goal": "Continuar su tarea en el proyecto correcto sin perder protecciones."
+    }
+  ],
+  "use_cases": [
+    {
+      "id": "UC-001",
+      "slug": "continuar-ejecucion-local",
+      "title": "Continuar una tarea con MCPEE local",
+      "actor": "ACT-001",
+      "goal": "Continuar una tarea cuando el servidor MCPEE no esta disponible.",
+      "dependencies": [],
+      "open_questions": [],
+      "basis": "documented",
+      "trigger": "La herramienta mcpee_run no esta disponible en el proyecto.",
+      "preconditions": [
+        "La persona usuaria ha solicitado una tarea en un proyecto concreto."
+      ],
+      "main_flow": [
+        "Identificar el proyecto correcto y explicar que mcpee_run no esta disponible.",
+        "Ofrecer la continuacion local explicita adecuada para la tarea.",
+        "Para consultar Git utilizar repo-status local; para ejecutar una tarea utilizar el CLI local disponible con sus protecciones."
+      ],
+      "alternatives": [
+        "Si la alternativa local tampoco funciona, mostrar el bloqueo real sin afirmar que se ejecuto la tarea."
+      ],
+      "postconditions": [
+        "La persona conoce el resultado observado o el bloqueo que impide continuar."
+      ],
+      "rules": [
+        "El CLI conserva la aprobacion de cambios sensibles y transferencias.",
+        "No realizar push ni operaciones destructivas automaticamente."
+      ],
+      "acceptance_criteria": [
+        {
+          "given": "mcpee_run no esta disponible para una consulta Git.",
+          "when": "Se identifica el proyecto de la tarea.",
+          "then": "Se ofrece repo-status local y se informa su resultado real."
+        },
+        {
+          "given": "mcpee_run no esta disponible para una tarea de ejecucion.",
+          "when": "Se usa el CLI local disponible.",
+          "then": "Se mantienen las protecciones y aprobaciones requeridas."
+        },
+        {
+          "given": "No esta disponible ni la herramienta ni la alternativa local.",
+          "when": "Se intenta continuar la tarea.",
+          "then": "Se informa el fallo real sin afirmar que se ejecuto."
+        }
+      ],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/recuperacion-mcpee.md",
+          "line": 5,
+          "quote": "Cuando `mcpee_run` no este disponible, MCPEE debe identificar el proyecto"
+        },
+        {
+          "path": "knowledge/sources/business/recuperacion-mcpee.md",
+          "line": 8,
+          "quote": "Para consultar Git utilizara el `repo-status` local existente."
+        }
+      ]
+    }
+  ],
+  "open_questions": [],
+  "decision_reconciliation": [],
+  "coverage": [
+    {
+      "path": "knowledge/sources/business/recuperacion-mcpee.md",
+      "line": 3,
+      "status": "covered",
+      "use_cases": [
+        "UC-001"
+      ],
+      "reason": "El caso cubre la continuacion local y sus protecciones."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-mcpee.md",
+      "line": 18,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Referencias al comportamiento existente, no requisitos adicionales."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-mcpee.md",
+      "line": 27,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Relaciona expresamente trabajo que no pertenece a este corte."
+    }
+  ]
+}

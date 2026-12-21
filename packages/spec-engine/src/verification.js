@@ -28,10 +28,34 @@ const schema = z.object({
   }).strict()).min(1),
 }).strict();
 
+function newerManualReview(root, slug, review) {
+  const directory = `.mcpee/reports/manual-reviews/${slug}`;
+  if (!fs.existsSync(projectPath(root, directory))) return false;
+  return fs.readdirSync(projectPath(root, directory)).filter(file => /^[a-f0-9-]+\.json$/.test(file))
+    .some(file => {
+      const relative = `${directory}/${file}`;
+      if (relative === review.path) return false;
+      const candidate = JSON.parse(fs.readFileSync(projectPath(root, relative), "utf8"));
+      return candidate.generated_by === "mcpee" && candidate.schema_version === 1 &&
+        candidate.feature === slug && candidate.check?.id === review.id &&
+        ["passed", "failed"].includes(candidate.outcome) && typeof candidate.completed_at === "string" &&
+        (candidate.completed_at > review.completed_at ||
+          candidate.completed_at === review.completed_at && candidate.outcome === "failed");
+    });
+}
+
 function implementationStatus(root, directory, reviews, drift, reviewedDrift = []) {
   const filename = projectPath(root, `${directory}/verification.json`);
-  if (!fs.existsSync(filename)) return { verified: false, status: "not-run", scope: "planned-implementation-checks" };
+  if (!fs.existsSync(filename)) return { verified: false, established: false, status: "not-run", scope: "planned-implementation-checks" };
   const record = schema.parse(JSON.parse(fs.readFileSync(filename, "utf8")));
+  const approvalMatches = reviews.specification.approved &&
+    reviews.specification.sha256 === record.specification_sha256;
+  const evidence = [...(record.report ? [{ path: record.report, sha256: record.report_sha256 }] : []),
+    ...(record.manual_reviews || [])];
+  const established = Boolean(approvalMatches && evidence.length && evidence.every(file => {
+    const filename = projectPath(root, file.path);
+    return fs.existsSync(filename) && digest(fs.readFileSync(filename)) === file.sha256;
+  }));
   const stale = [];
   if (drift.length || ["specification", "plan", "tasks"].some(stage =>
     !reviews[stage].approved || reviews[stage].sha256 !== record[`${stage}_sha256`])) stale.push("canonical-phases");
@@ -43,11 +67,12 @@ function implementationStatus(root, directory, reviews, drift, reviewedDrift = [
   }
   for (const review of record.manual_reviews || []) {
     if (!stale.includes(review.path) &&
-        require("./manual-review").reviewSuperseded(root, directory.split("/").at(-1), review)) {
+        (require("./manual-review").reviewSuperseded(root, directory.split("/").at(-1), review) ||
+         newerManualReview(root, directory.split("/").at(-1), review))) {
       stale.push(review.path);
     }
   }
-  return { verified: stale.length === 0, status: stale.length ? "stale" : "passed",
+  return { verified: stale.length === 0, established, status: stale.length ? "stale" : "passed",
     scope: record.scope, product_acceptance: record.product_acceptance, report: record.report,
     use_cases: record.use_cases, ...(record.manual_reviews ? { manual_reviews: record.manual_reviews } : {}), stale };
 }
@@ -122,7 +147,12 @@ function recordImplementationVerification(root, slug, canonical, reportPath) {
     attributes: { feature: slug, report: reportPath, evaluation_id: record.evaluation_id,
       scope: record.scope, use_case_count: record.use_cases.length, product_acceptance: record.product_acceptance },
   });
-  require("./relocation").relocateFeature(root, slug, "approved");
+  if (manifest.proposal_lineage) {
+    require("./atomic-publication").promoteVerifiedCase(root, slug);
+  } else {
+    require("./relocation").relocateFeature(root, slug, "approved");
+    require("./canonical-case-moves").promoteVerifiedFeature(root, slug);
+  }
   refreshWorkspaceIndex(root);
   const indexing = require("../../source-engine/src/sync").syncProject(root, {
     generateDocumentation: false, discoverSpecifications: false, tools: [], graphify: { installed: false },

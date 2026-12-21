@@ -25,6 +25,10 @@ Routing, MCP, CLI, Copilot SDK and hook events are stored in
 - data-transfer approval decisions;
 - execution outcomes.
 
+Post-change indexing and check execution record separate start and completion
+events. Their completion events include `duration_ms`; a missing completion
+event does not imply the corresponding phase succeeded.
+
 The SDK's `parentId` marks the chronologically preceding SDK event, not a
 causal parent; MCPEE keeps it as `sdk_previous_event_id`. Explicit tool
 completions are linked to their matching tool start. Uncorrelated events are
@@ -37,6 +41,17 @@ self-reported checklist.
 
 MCPEE records only the events and payloads exposed by the active SDK and hooks.
 It does not fabricate missing events or token counts.
+
+`mcpee.cli.run.started` records the requested context mode; data-transfer
+approval records the actual packaged `context_kind` and retrieval method.
+Each run report separates the requested and used context mode from workflow
+selection, SDK/workflow execution, and product acceptance. These fields remain
+`not-recorded` or `not-verified` when local evidence does not establish them;
+selection alone is never reported as execution or acceptance.
+MCP approval cancellation without a decision is recorded separately from a
+channel failure or an explicit denial. Pending validation checks remain
+blocked in the lifecycle report even if the session reports no file changes.
+Selecting a workflow is not evidence that it ran or was accepted.
 
 ## Inspect traces
 
@@ -127,6 +142,9 @@ Reading rules for the library:
   whole-file string during long runs. Invalid records fail explicitly and
   retention preserves the original file if validation fails. APIs returning
   all events still require memory for their parsed results.
+- Run reports, session recovery and CodeGraph runtime-claim lookup scan retained
+  events without collecting the entire journal. Run reports may scan it twice;
+  large journals can still take time and hold the telemetry lock during a scan.
 - Aggregated observations and explicitly exported reports do not expire
   automatically.
 - Redaction removes common credential patterns and secret-like fields but

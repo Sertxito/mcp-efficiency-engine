@@ -1,0 +1,20 @@
+{
+  "generated_by": "mcpee",
+  "stage": "tasks",
+  "reviewer": "MCPEE automated validation",
+  "sha256": "ffe16b6788bc1c5758ed75c52b32de443060ec1f175db15497d1137f1a9e70c9",
+  "approved_at": "2026-12-02T11:31:46.006Z",
+  "validation_source": "mcpee-automatic",
+  "specification_sha256": "419e316bef9fc83720898ce58ff6d730ba53e7f6dd2946e54e524fa5ce7140b0",
+  "plan_sha256": "051a54c166148c2c6934c0bff3a9aee24fdda165678bd92df3e7d4c644bade2f",
+  "artifacts": [
+    {
+      "path": "docs/specifications/approved/recuperacion-mcpee/tasks.md",
+      "content": "# Implementacion de recuperacion local\n\n[Canonical specification](spec.md)\n[Validated technical plan](plan.md)\n\nValidation authorizes phase progression, not product acceptance or execution of risky commands.\n\n## Dependency-ordered work\n\n- [ ] **TASK-001**: Ofrecer continuacion local explicita sin eludir autorizaciones y verificar las instrucciones generadas. | Kind: implementation | Cases: [UC-001](continuar-ejecucion-local.md) | Paths: packages/copilot-renderer/src/render.js, tests/project.test.js | Depends on: none | Checks: CHECK-001\n- [ ] **TASK-002**: Documentar la recuperacion local y sus limitaciones observables. | Kind: documentation | Related cases (traceability only): [UC-001](continuar-ejecucion-local.md) | Paths: docs/COPILOT-EXECUTION.md | Depends on: TASK-001 | Checks: CHECK-001\n\n## Open decisions\n\n"
+    },
+    {
+      "path": "docs/specifications/approved/recuperacion-mcpee/tasks.json",
+      "content": "{\n  \"title\": \"Implementacion de recuperacion local\",\n  \"specification_sha256\": \"419e316bef9fc83720898ce58ff6d730ba53e7f6dd2946e54e524fa5ce7140b0\",\n  \"plan_sha256\": \"051a54c166148c2c6934c0bff3a9aee24fdda165678bd92df3e7d4c644bade2f\",\n  \"tasks\": [\n    {\n      \"id\": \"TASK-001\",\n      \"description\": \"Ofrecer continuacion local explicita sin eludir autorizaciones y verificar las instrucciones generadas.\",\n      \"kind\": \"implementation\",\n      \"use_cases\": [\n        \"UC-001\"\n      ],\n      \"paths\": [\n        \"packages/copilot-renderer/src/render.js\",\n        \"tests/project.test.js\"\n      ],\n      \"depends_on\": [],\n      \"checks\": [\n        \"CHECK-001\"\n      ]\n    },\n    {\n      \"id\": \"TASK-002\",\n      \"description\": \"Documentar la recuperacion local y sus limitaciones observables.\",\n      \"kind\": \"documentation\",\n      \"use_cases\": [\n        \"UC-001\"\n      ],\n      \"paths\": [\n        \"docs/COPILOT-EXECUTION.md\"\n      ],\n      \"depends_on\": [\n        \"TASK-001\"\n      ],\n      \"checks\": [\n        \"CHECK-001\"\n      ]\n    }\n  ],\n  \"open_questions\": []\n}\n"
+    }
+  ]
+}

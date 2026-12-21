@@ -129,6 +129,45 @@ test("resumable session refuses changed task or route before acquisition", t => 
   }), /differs from the interrupted execution/);
 });
 
+test("session admission cannot race a specification migration", t => {
+  const root = project(t);
+  const journal = create(root);
+  updateSession(journal, "interrupted");
+  const directory = path.join(root, ".mcpee", "state", "runs");
+  fs.mkdirSync(directory, { recursive: true });
+  const lock = path.join(directory, "admission.lock");
+  fs.writeFileSync(lock, JSON.stringify({ owner_pid: process.pid, kind: "specification-archive" }));
+  const before = fs.readFileSync(journal.filename);
+  assert.throws(() => acquireSession(root, sessionId, { task, ...route, prompt_sha256: promptHash }), /admission is busy/);
+  assert.deepEqual(fs.readFileSync(journal.filename), before);
+  assert.ok(fs.existsSync(lock));
+});
+
+test("resumable lifecycle session accepts the original MCP task hash without losing route guards", t => {
+  const root = project(t);
+  const originalTask = "Corrige el flujo aprobado";
+  const lifecycleTask = "Implementa TASK-001";
+  const journal = createSessionRecord(root, {
+    session_id: sessionId, task_sha256: hash(lifecycleTask),
+    origin_task_sha256: hash(originalTask), execution_sha256: "a".repeat(64),
+    ...route, trace_id: crypto.randomUUID(),
+  });
+  updateSession(journal, "interrupted");
+  const lease = acquireSession(root, sessionId, {
+    task: originalTask, ...route, prompt_sha256: promptHash,
+    origin_task_sha256: hash(originalTask), require_context_identity: false,
+  });
+  assert.equal(lease.record.status, "resuming");
+  lease.release();
+  journal.record.status = "interrupted";
+  journal.record.owner_pid = 2147483647;
+  fs.writeFileSync(journal.filename, JSON.stringify(journal.record));
+  assert.throws(() => acquireSession(root, sessionId, {
+    task: "Otra tarea", ...route, prompt_sha256: promptHash,
+    origin_task_sha256: hash("Otra tarea"), require_context_identity: false,
+  }), /differs from the interrupted execution/);
+});
+
 test("resumable session rejects a live owner and serializes concurrent recovery", t => {
   const root = project(t);
   const journal = create(root);
@@ -144,6 +183,20 @@ test("resumable session rejects a live owner and serializes concurrent recovery"
     task, ...route, prompt_sha256: promptHash,
   }), /Another process may be resuming/);
   first.release();
+});
+
+test("a lock with a nonexistent owner remains untouched pending authorized recovery", t => {
+  const root = project(t);
+  const journal = create(root);
+  updateSession(journal, "interrupted");
+  const lock = `${journal.filename}.lock`;
+  const contents = JSON.stringify({ pid: 2147483647, session_id: sessionId });
+  fs.writeFileSync(lock, contents);
+  assert.throws(() => acquireSession(root, sessionId, {
+    task, ...route, prompt_sha256: promptHash,
+  }), /owner was not found.*authorization/);
+  assert.equal(fs.readFileSync(lock, "utf8"), contents);
+  assert.equal(JSON.parse(fs.readFileSync(journal.filename, "utf8")).status, "interrupted");
 });
 
 test("resumable session validates UUIDs and rejects symlink records", t => {

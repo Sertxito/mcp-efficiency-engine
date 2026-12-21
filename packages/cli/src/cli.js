@@ -8,7 +8,7 @@ const { spawnSync } = require("node:child_process");
 const readline = require("node:readline/promises");
 const { reportEmbeddingProgress, reportActivity, setActivityStep } = require("./activity");
 const { selectOptions, askQuestion } = require("./terminal-select");
-const { addMemory, listMemory, searchMemory } = require("../../memory-engine/src/memory");
+const { addMemory, listMemory, removeMemory, searchMemory } = require("../../memory-engine/src/memory");
 const { initializeProject, PROJECT_DIRECTORIES, approvalHookInstalled } = require("../../core/src/project");
 const {
   readEvents,
@@ -67,25 +67,26 @@ const { runWorkflow } = require("../../workflow-engine/src/workflow");
 const { auditHarness } = require("../../asset-audit/src/audit");
 const { buildSkillHealth } = require("../../asset-audit/src/skill-health");
 const { createPlan, listPlans } = require("../../planning-engine/src/planning");
-const { listFeatures, featureStatus, approveStage, resolveDecision, migrateDrafts, refreshWorkspaceIndex } = require("../../spec-engine/src/lifecycle");
+const { listFeatures, featureStatus, approveStage, resolveDecision, addDecision, migrateDrafts, refreshWorkspaceIndex } = require("../../spec-engine/src/lifecycle");
 const {
   checkSpecDrift,
   discoverBrownfieldSpec,
-  listBrownfieldSpecs,
   ratifyBrownfieldSpec,
-  prepareApprovedSpecContext,
 } = require("../../spec-engine/src/brownfield");
+const { listProjectSpecifications, prepareApprovedSpecContext } = require("../../spec-engine/src/contracts");
 const { generateProjectDocumentation } = require("../../documentation-engine/src/generate");
 const { decideLearning, listLearning, proposeLearning } = require("../../learning-engine/src/learning");
 const { routeTask } = require("../../routing-engine/src/route");
-const { packRelevantContext, runCopilotTask } = require("../../execution-engine/src/copilot");
-const { writeRunReport } = require("../../execution-engine/src/run-report");
+const { packRelevantContext, prepareReconciliationContext, runCopilotTask } = require("../../execution-engine/src/copilot");
+const { writeRunReport, summarizeRunTelemetry } = require("../../execution-engine/src/run-report");
 const {
   capabilityRegistry,
   manageCapability,
   installAllCapabilities,
   readCatalog,
   renderCatalog,
+  previewCatalogMerge,
+  confirmCatalogMerge,
 } = require("../../copilot-renderer/src/render");
 const {
   detectProjectCapabilities,
@@ -455,6 +456,12 @@ async function requestApprovalFromHost(kind, details, environment = null) {
           failure.message.length <= 1000) {
         throw new Error(`The VS Code approval channel failed: ${redact(failure.message)}`);
       }
+      if (failure?.error === "approval-no-decision" && typeof failure.message === "string" &&
+          failure.message.length <= 1000) {
+        const error = new Error(`The VS Code approval request ended without a decision: ${redact(failure.message)}`);
+        error.code = "approval-no-decision";
+        throw error;
+      }
     }
     throw new Error(`The VS Code approval broker returned HTTP ${response.status}.`);
   }
@@ -515,11 +522,11 @@ function printHelp() {
     "  status     Show local installation, source, and telemetry state",
     "  doctor     Validate required local artifacts and indexes",
     "  trace      Inspect actual Copilot hook events",
-    "  memory     Add or list explicit project memories",
+    "  memory     Add, list, search, or remove explicit project memories",
     "  observe    Summarize locally recorded telemetry",
     "  view       Generate the local human-readable evidence library",
     "  telemetry  Validate the schema and redaction of locally recorded events",
-    "  sync       Incrementally ingest, normalize, and index project knowledge",
+    "  sync       Index project changes and propose functional changes after transfer approval",
     "  knowledge  Search local project sources and CodeGraph symbol knowledge",
     "  impact     Show source-code dependents and linked documents",
     "  drift      Review unresolved local documentation links",
@@ -538,6 +545,7 @@ function printHelp() {
     "  learn      Propose, inspect, and explicitly approve evaluated learning",
     "  tasks      Review automatically generated follow-up tasks",
     "  route      Create a deterministic local execution plan for a task",
+    "  repo-status  Inspect local Git state without a model or network",
     "  run        Execute a routed task with GitHub Copilot and approval hooks",
     "  explain    Explain the installed catalog, local tools, and knowledge state",
     "  rebuild    Reprocess local sources and regenerate derived knowledge",
@@ -548,6 +556,7 @@ function printHelp() {
     "Options:",
     "  --project <path>  Project root (default: current directory)",
     "  init --prepare-only  Prepare local tools/indexes without paid brownfield authoring",
+    "  sync --index-only  Refresh local indexes without functional proposal authoring",
     "  --mcp-config <auto|portable|vscode>  Select one project MCP config format (default: auto)",
     "  --session <id>    Filter traces by Copilot session",
     "  --event <name>    Filter traces by hook event",
@@ -557,6 +566,7 @@ function printHelp() {
     "  memory add --kind <kind> --text <text> [--source <path>]",
     "  memory list [--kind <kind>]",
     "  memory search --query <text> [--limit <n>]",
+    "  memory remove <entry-id>",
     "  knowledge search|graph --query <text> [--mode lexical|vector] [--limit <n>] [--json]",
     "  knowledge context --query <text> [--max-tokens <n>] [--json]",
     "  knowledge embeddings status|setup|index [--profile light|bge-m3]",
@@ -564,10 +574,15 @@ function printHelp() {
     "  specs discover | list [--all] | drift [--json]",
     "  specs scopes [--json] (read-only bounded brownfield authoring scopes)",
     "  specs reconcile [--json] (hash-linked brownfield cross-scope review matrix)",
+    "  specs supersession-preview|supersession-confirm --previous <feature> [--previous-case <id>] --successor <feature> [--successor-case <id>] --reviewer <name> --reason <text> [--confirm-sha256 <hash>]",
+    "  specs create-successor --slug <approved-feature> --successor <new-slug> --question <text> --answer <text> --reviewer <name> --confirm-sha256 <hash> [--scope product|UC-001]",
+    "  specs coverage-preview|coverage-confirm --slug <feature> --id <Q-ID> --changes-file <json-file> [--confirm-sha256 <preview-hash>]",
     "  specs status [--slug <feature>] [--json] | specs migrate [--json]",
-    "  specs review --slug <feature> --reviewer <owner> --confirm-sha256 <digest>",
+    "  specs register-proposals | review-proposals|approve-proposals|publish-proposals (--proposals-json <array> | --proposals-file <path>) --reviewer <owner> [--reason <instruction>]",
+    "  specs review --slug <feature> [--case UC-001 ...] --reviewer <owner> --confirm-sha256 <digest>",
     "  specs decide --slug <feature> --id Q-001 --answer <decision> --reviewer <owner> --resolution resolved|pending|deferred",
-    "  specs revise-decision --slug <feature> --id Q-001 --answer <decision> --reviewer <owner> --confirm-sha256 <current-spec-digest>",
+    "  specs add-decision --slug <feature> --scope product|UC-001 --question <text> --answer <decision> --reviewer <owner> --resolution resolved|pending|deferred",
+    "  specs revise-decision --slug <feature> (--id Q-001 --answer <decision> | --revisions-json <array>) --reviewer <owner> --confirm-sha256 <current-spec-digest>",
     "  specs approve --slug <feature> --stage specification|plan|tasks --reviewer <owner> --confirm-sha256 <digest>",
     "  specs manual-preview --slug <feature> --id CHECK-001 | specs manual-review --slug <feature> --id CHECK-001 --reviewer <name> --outcome passed|failed --findings <evidence> --confirm-sha256 <review-digest>",
     "  specs reconcile-lifecycle --report-id <uuid> --run-id <uuid>",
@@ -612,7 +627,6 @@ async function runTrace(root, args) {
     process.stdout.write(`${JSON.stringify(event, null, 2)}\n`);
     return 0;
   }
-
   const session = optionValue(args, "--session");
   const traceId = optionValue(args, "--trace-id");
   const eventName = optionValue(args, "--event");
@@ -677,15 +691,64 @@ function runStatus(root) {
   return state ? 0 : 1;
 }
 
+function reportCatalogConflicts(conflicts = []) {
+  if (!conflicts.length) return;
+  process.stderr.write("[mcpee] Local edits were preserved instead of overwritten or deleted. Review these paths:\n");
+  for (const relative of conflicts) process.stderr.write(`  ${relative}\n`);
+  process.stderr.write("[mcpee] Preview a safe merge with 'mcpee capabilities merge-preview <path>'. Review the candidate and catalog side file; apply only with 'mcpee capabilities merge-confirm <proposal-id> --confirm-sha256 <reviewed-sha256>'.\n");
+}
+
 async function runCapabilities(root, args) {
   const action = args[0] || "list";
-  if (!["list", "install", "update", "remove"].includes(action)) {
+  if (!["list", "install", "update", "remove", "merge-preview", "merge-confirm"].includes(action)) {
     process.stderr.write(`[mcpee] Unknown capabilities action: ${action}\n`);
     return 2;
   }
   if (!fs.existsSync(path.join(root, ".mcpee/state/project.json"))) {
     process.stderr.write("[mcpee] Project is not initialized. Run mcpee init first.\n");
     return 1;
+  }
+  if (action === "merge-preview") {
+    const positional = args.slice(1).filter((argument, index, all) =>
+      !argument.startsWith("--") && (index === 0 || !all[index - 1].startsWith("--")));
+    if (positional.length !== 1) {
+      process.stderr.write("[mcpee] Usage: mcpee capabilities merge-preview <project-relative-path>\n");
+      return 2;
+    }
+    try {
+      const proposal = previewCatalogMerge(root, positional[0]);
+      process.stdout.write(`[mcpee] Merge proposal ${proposal.proposal_id}: ${proposal.mode} (${proposal.reason}).\n`);
+      process.stdout.write(`[mcpee] Review candidate: ${proposal.candidate_path}\n`);
+      process.stdout.write(`[mcpee] Current catalog version: ${proposal.remote_path}\n`);
+      process.stdout.write(`[mcpee] Candidate SHA-256: ${proposal.candidate_sha256}\n`);
+      process.stdout.write(`[mcpee] Apply only after review: mcpee capabilities merge-confirm ${proposal.proposal_id} --confirm-sha256 ${proposal.candidate_sha256}\n`);
+      if (proposal.mode === "manual") {
+        process.stdout.write("[mcpee] Resolve the candidate manually and remove all conflict markers before confirming.\n");
+      }
+      return 0;
+    } catch (error) {
+      process.stderr.write(`[mcpee] Catalog merge preview failed: ${error.message}\n`);
+      return 1;
+    }
+  }
+  if (action === "merge-confirm") {
+    const positional = args.slice(1).filter((argument, index, all) =>
+      !argument.startsWith("--") && (index === 0 || !all[index - 1].startsWith("--")));
+    const proposalId = positional[0];
+    const expectedSha256 = optionValue(args, "--confirm-sha256");
+    if (positional.length !== 1 || !args.includes("--confirm-sha256") || !expectedSha256) {
+      process.stderr.write("[mcpee] Usage: mcpee capabilities merge-confirm <proposal-id> --confirm-sha256 <reviewed-sha256>\n");
+      return 2;
+    }
+    try {
+      const result = confirmCatalogMerge(root, proposalId, expectedSha256);
+      process.stdout.write(`[mcpee] Applied reviewed merge to ${result.file_path}.\n`);
+      process.stdout.write(`[mcpee] Verified original backup: ${result.backup_path} (SHA-256 ${result.backup_sha256}).\n`);
+      return 0;
+    } catch (error) {
+      process.stderr.write(`[mcpee] Catalog merge confirmation failed: ${error.message}\n`);
+      return 1;
+    }
   }
   const rawType = optionValue(args, "--type").toLowerCase().replaceAll("_", "-");
   const typeAliases = {
@@ -755,6 +818,7 @@ async function runCapabilities(root, args) {
       const result = installAllCapabilities(root, type || null);
       process.stdout.write(`[mcpee] Catalog installed locally: scope=${result.type}; selected=${result.selected}; newly installed including dependencies=${result.newly_installed}; files created=${result.changes.created}, updated=${result.changes.updated}, removed=${result.changes.removed}, preserved=${result.changes.preserved}.\n`);
       process.stdout.write("[mcpee] Installation does not execute agents or workflows; task routing selects relevant installed assets only.\n");
+      reportCatalogConflicts(result.conflicts);
       return 0;
     } catch (error) {
       process.stderr.write(`[mcpee] Catalog install failed: ${error.message}\n`);
@@ -770,6 +834,7 @@ async function runCapabilities(root, args) {
     }
     const result = renderCatalog(root);
     process.stdout.write(`[mcpee] Updated ${installed.length} installed capability entries; generated files created=${result.counts.created}, updated=${result.counts.updated}, removed=${result.counts.removed}.\n`);
+    reportCatalogConflicts(result.conflicts);
     return 0;
   }
   if (!id) {
@@ -788,6 +853,7 @@ async function runCapabilities(root, args) {
   try {
     const result = manageCapability(root, action, matches[0].type, id);
     process.stdout.write(`[mcpee] Capability ${result.type}/${result.id}: ${result.status}; files created=${result.changes.created}, updated=${result.changes.updated}, removed=${result.changes.removed}.\n`);
+    reportCatalogConflicts(result.conflicts);
     return 0;
   } catch (error) {
     process.stderr.write(`[mcpee] Capability ${action} failed: ${error.message}\n`);
@@ -904,7 +970,7 @@ async function refreshConfiguredEmbeddings(root) {
   return buildEmbeddingIndex(root, { profile, onProgress: reportEmbeddingProgress });
 }
 
-async function runSync(root, { allowSourceFailures = false } = {}) {
+async function runSync(root, { allowSourceFailures = false, generateProposals = false } = {}) {
   const statePath = path.join(root, ".mcpee", "state", "project.json");
   if (!fs.existsSync(statePath)) {
     process.stderr.write("[mcpee] Project is not initialized. Run mcpee init first.\n");
@@ -929,8 +995,8 @@ async function runSync(root, { allowSourceFailures = false } = {}) {
   process.stdout.write(`  generated documentation written=${result.documentation.counts.written} preserved=${result.documentation.counts.preserved}\n`);
   process.stdout.write(`  Project workspace: ${result.documentation.workspace?.path || refreshWorkspaceIndex(root).path}; next steps: mcpee specs status.\n`);
   process.stdout.write(`  unified evidence graph nodes=${result.unifiedGraph.node_count} edges=${result.unifiedGraph.edge_count}\n`);
-  if (result.specifications.status !== "empty") {
-    process.stdout.write(`  specification proposals ${result.specifications.status}: ${result.specifications.indexPath}; approved contracts and previous drafts preserved\n`);
+  if (!["empty", "not-requested"].includes(result.specifications.status)) {
+    process.stdout.write(`  non-authoritative static evidence inventories ${result.specifications.status}: ${result.specifications.indexPath}; local discovery does not approve requirements\n`);
   }
   if (specDrift.specifications.length) {
     process.stdout.write(`  specification drift: current=${specDrift.current} drifted=${specDrift.drifted}; run mcpee specs drift for details\n`);
@@ -957,13 +1023,78 @@ async function runSync(root, { allowSourceFailures = false } = {}) {
   } else {
     process.stderr.write(`[mcpee] CodeGraph sync failed: ${codeGraph.error}\n`);
   }
-  return (!allowSourceFailures && result.counts.failed > 0) || !["ready", "not-applicable"].includes(codeGraph.status) || result.graphify.status === "failed" ? 1 : 0;
+  const failed = (!allowSourceFailures && result.counts.failed > 0) ||
+    !["ready", "not-applicable"].includes(codeGraph.status) || result.graphify.status === "failed";
+  if (failed || !generateProposals) return failed ? 1 : 0;
+  const proposals = await runBrownfield(root, [], { prepared: true, incremental: true });
+  return proposals.exitCode;
 }
 
 function runSpecs(root, args) {
   const [action = "list"] = args;
   const json = args.includes("--json");
   let result;
+  if (["--help", "-h", "help"].includes(action)) {
+    printHelp();
+    return 0;
+  }
+  if (["coverage-preview", "coverage-confirm"].includes(action)) {
+    const file = optionValue(args, "--changes-file");
+    if (!file || file.startsWith("--")) throw new Error("Coverage correction requires --changes-file with sections and evidence arrays.");
+    const changes = JSON.parse(fs.readFileSync(path.resolve(root, file), "utf8"));
+    if (!changes || Object.keys(changes).some(key => !["sections", "evidence"].includes(key))) {
+      throw new Error("Coverage changes must contain only sections and evidence.");
+    }
+    const selection = { slug: optionValue(args, "--slug"), decisionId: optionValue(args, "--id"),
+      sections: changes.sections, evidence: changes.evidence };
+    const api = require("../../spec-engine/src/coverage-revision");
+    if (action === "coverage-preview") {
+      process.stdout.write(`${JSON.stringify(api.previewCoverageRevision(root, selection), null, 2)}\n`);
+      return 0;
+    }
+    return api.confirmCoverageRevision(root, { ...selection, confirmSha256: optionValue(args, "--confirm-sha256") })
+      .then(value => {
+        process.stdout.write(`${JSON.stringify({ lifecycle: value.lifecycle, revision: value.revision,
+          changedPaths: value.changedPaths }, null, 2)}\n`);
+        return 0;
+      });
+  }
+  if (action === "create-successor") {
+    result = require("../../spec-engine/src/successor").createSuccessor(root, {
+      slug: optionValue(args, "--slug"), successor: optionValue(args, "--successor"),
+      question: optionValue(args, "--question"), answer: optionValue(args, "--answer"),
+      reviewer: optionValue(args, "--reviewer"), scope: optionValue(args, "--scope") || "product",
+      confirmSha256: optionValue(args, "--confirm-sha256"),
+    });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return 0;
+  }
+  if (["register-proposals", "review-proposals", "approve-proposals", "publish-proposals"].includes(action)) {
+    const identities = require("../../spec-engine/src/proposal-identities");
+    if (action === "register-proposals") {
+      result = identities.registerExistingProposals(root);
+    } else {
+      if (args.includes("--proposals-json") && args.includes("--proposals-file")) {
+        throw new Error("Choose either --proposals-json or --proposals-file, not both.");
+      }
+      const file = optionValue(args, "--proposals-file");
+      if (args.includes("--proposals-file") && (!file || file.startsWith("--"))) throw new Error("--proposals-file requires a path.");
+      const text = file ? fs.readFileSync(path.resolve(root, file), "utf8") : optionValue(args, "--proposals-json");
+      let proposals;
+      try {
+        proposals = JSON.parse(text);
+      } catch (error) {
+        if (error instanceof SyntaxError) throw new Error("Proposal selection must be a JSON array of {id, sha256} objects.", { cause: error });
+        throw error;
+      }
+      const input = { proposals, reviewer: optionValue(args, "--reviewer"), reason: optionValue(args, "--reason") };
+      result = action === "review-proposals" ? identities.reviewProposals(root, input)
+        : action === "approve-proposals" ? identities.approveProposals(root, input)
+          : require("../../spec-engine/src/atomic-publication").publishProposals(root, input);
+    }
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return 0;
+  }
   if (action === "drift-preview" || action === "drift-review") {
     const slug = optionValue(args, "--slug"), sourcePath = optionValue(args, "--source");
     const review = require("../../spec-engine/src/source-drift-review");
@@ -1000,26 +1131,42 @@ function runSpecs(root, args) {
     }
     return result.status === "blocked" ? 2 : 0;
   }
+  if (["supersession-preview", "supersession-confirm"].includes(action)) {
+    const api = require("../../spec-engine/src/supersession");
+    const selection = { previous: optionValue(args, "--previous"), successor: optionValue(args, "--successor"),
+      previousCaseId: optionValue(args, "--previous-case"), successorCaseId: optionValue(args, "--successor-case"),
+      reviewer: optionValue(args, "--reviewer"), reason: optionValue(args, "--reason") };
+    result = action === "supersession-preview" ? api.previewSupersession(root, selection)
+      : api.confirmSupersession(root, { ...selection, confirmSha256: optionValue(args, "--confirm-sha256") });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return 0;
+  }
   if (action === "reconcile") {
     result = require("../../spec-engine/src/reconciliation").buildSpecificationReconciliation(root);
     if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     else {
       const { summary } = result;
       process.stdout.write(`[mcpee] Brownfield reconciliation: ${result.status}; scopes=${summary.scopes}, structurally validated=${summary.structurally_validated}, missing=${summary.missing_specifications}, blocked=${summary.blocked_scopes}, duplicate candidates=${summary.duplicate_candidates}, cross-scope technical links=${summary.cross_scope_source_dependencies}.\n`);
+      for (const change of result.predecessor_changes) process.stdout.write(`  ${change.status === "superseded" ? "RECONCILED" : change.status === "stale" ? "BLOCKED" : "REVIEW"} ${change.successor.feature} -> ${change.predecessor.feature}${change.predecessor.missing ? " (missing)" : ""}: ${change.disposition}\n`);
+      for (const source of result.removed_sources) process.stdout.write(`  BLOCKED removed source ${source.path}: ${source.disposition}\n`);
       process.stdout.write(`  Evidence matrix: ${result.path}; graph=${result.graph.status}; owner review required; no requirements or product acceptance were approved.\n`);
     }
     return ["blocked", "incomplete"].includes(result.status) ? 2 : 0;
   }
-  if (["status", "approve", "review", "decide", "revise-decision", "migrate", "recover"].includes(action)) {
+  if (["status", "approve", "review", "decide", "add-decision", "revise-decision", "migrate", "recover"].includes(action)) {
     const slug = optionValue(args, "--slug");
     if (action === "status") {
-      result = slug ? listFeatures(root).find((feature) => feature.id === slug) || featureStatus(root, slug) : listFeatures(root);
+      result = slug ? require("../../spec-engine/src/lifecycle").singleFeatureStatus(root, slug) : listFeatures(root);
     } else if (action === "migrate") {
       result = migrateDrafts(root);
     } else if (action === "review") {
-      result = require("../../spec-engine/src/lifecycle").reviewSpecification(root, {
-        slug, reviewer: optionValue(args, "--reviewer"), confirmSha256: optionValue(args, "--confirm-sha256"),
-      });
+      const caseIds = args.flatMap((value, index) => value === "--case" ? [args[index + 1]] : []);
+      if (caseIds.some(value => !value || value.startsWith("--"))) throw new Error("--case requires a use-case ID.");
+      result = require("../../spec-engine/src/lifecycle").reviewSpecifications(root, {
+        specifications: [{ slug, sha256: optionValue(args, "--confirm-sha256"),
+          ...(caseIds.length ? { case_ids: caseIds } : {}) }],
+        reviewer: optionValue(args, "--reviewer"),
+      }).results[0];
     } else if (action === "approve") {
       if (args.includes("--all-current")) {
         if (slug || optionValue(args, "--stage") && optionValue(args, "--stage") !== "specification") {
@@ -1047,11 +1194,33 @@ function runSpecs(root, args) {
       result = require("../../spec-engine/src/phases").recoverAuthoring(root, optionValue(args, "--candidate"), sources, {
         confirmSha256: optionValue(args, "--confirm-sha256"),
       });
-    } else if (action === "revise-decision") {
-      result = require("../../spec-engine/src/lifecycle").reviseDecision(root, {
-        slug, id: optionValue(args, "--id"), answer: optionValue(args, "--answer"),
-        reviewer: optionValue(args, "--reviewer"), confirmSha256: optionValue(args, "--confirm-sha256"),
+    } else if (action === "add-decision") {
+      result = addDecision(root, {
+        slug,
+        scope: optionValue(args, "--scope", "product"),
+        question: optionValue(args, "--question"),
+        answer: optionValue(args, "--answer"),
+        reviewer: optionValue(args, "--reviewer"),
+        resolution: optionValue(args, "--resolution") || "resolved",
       });
+    } else if (action === "revise-decision") {
+      const lifecycle = require("../../spec-engine/src/lifecycle");
+      const reviewer = optionValue(args, "--reviewer"), confirmSha256 = optionValue(args, "--confirm-sha256");
+      if (args.includes("--revisions-json")) {
+        if (args.includes("--id") || args.includes("--answer")) throw new Error("--revisions-json cannot be combined with --id or --answer.");
+        let revisions;
+        try {
+          revisions = JSON.parse(optionValue(args, "--revisions-json"));
+        } catch (error) {
+          if (error instanceof SyntaxError) throw new Error("--revisions-json must be a JSON array of {id, answer} objects.", { cause: error });
+          throw error;
+        }
+        result = lifecycle.reviseDecisions(root, { slug, revisions, reviewer, confirmSha256 });
+      } else {
+        result = lifecycle.reviseDecision(root, {
+          slug, id: optionValue(args, "--id"), answer: optionValue(args, "--answer"), reviewer, confirmSha256,
+        });
+      }
     } else {
       if (!args.includes("--resolution")) {
         throw new Error("specs decide requires explicit --resolution resolved|pending|deferred; answer text alone does not close or defer a decision.");
@@ -1061,9 +1230,10 @@ function runSpecs(root, args) {
         resolution: optionValue(args, "--resolution"),
       });
     }
-    const navigation = refreshWorkspaceIndex(root);
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    if (!json) process.stdout.write(`[mcpee] Start here: ${navigation.path} (${navigation.status}). Draft, approved and implemented are separate states.\n`);
+    if (action === "status" && !json) {
+      process.stdout.write(`${require("../../spec-engine/src/status-presentation").formatStatus(root, Array.isArray(result) ? result : [result])}\n`);
+    } else process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (!json) process.stdout.write(`[mcpee] Start here: ${require("../../spec-engine/src/lifecycle").navigationTarget(root)}. Draft, approved and implemented are separate states.\n`);
     return 0;
   }
   if (action === "discover") {
@@ -1080,7 +1250,7 @@ function runSpecs(root, args) {
     return 0;
   }
   if (action === "list") {
-    result = listBrownfieldSpecs(root, { includeArchived: args.includes("--all") });
+    result = listProjectSpecifications(root, { includeArchived: args.includes("--all") });
     if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     else if (!result.length) process.stdout.write("[mcpee] No brownfield specification proposals or approvals found.\n");
     else for (const spec of result) {
@@ -1111,7 +1281,7 @@ function runSpecs(root, args) {
     process.stdout.write(`  reviewed proposal SHA-256=${result.proposalSha256}\n`);
     return 0;
   }
-  throw new Error("Use mcpee specs status|migrate|discover|scopes|list|drift; specs decide --slug <id> --id Q-001 --answer <text> --reviewer <owner> --resolution resolved|pending|deferred; specs revise-decision --slug <id> --id Q-001 --answer <text> --reviewer <owner> --confirm-sha256 <current-spec-digest>; specs review --slug <id> --reviewer <owner> --confirm-sha256 <digest>; specs approve --slug <id> --stage specification|plan|tasks --reviewer <owner> --confirm-sha256 <digest>; or legacy specs ratify.");
+  throw new Error("Use mcpee specs status|migrate|discover|scopes|list|drift; specs decide --slug <id> --id Q-001 --answer <text> --reviewer <owner> --resolution resolved|pending|deferred; specs add-decision --slug <id> --scope product|UC-001 --question <text> --answer <text> --reviewer <owner>; specs revise-decision --slug <id> (--id Q-001 --answer <text> | --revisions-json <array>) --reviewer <owner> --confirm-sha256 <current-spec-digest>; specs review --slug <id> --reviewer <owner> --confirm-sha256 <digest>; specs approve --slug <id> --stage specification|plan|tasks --reviewer <owner> --confirm-sha256 <digest>; or legacy specs ratify.");
 }
 
 async function approveMaintenance(action, description) {
@@ -1696,6 +1866,9 @@ function printImpactPreflight(preflight) {
   for (const sourcePath of preflight.unindexed) {
     process.stdout.write(`  Not indexed: ${sourcePath}\n`);
   }
+  for (const stale of preflight.stale_sources || []) {
+    process.stdout.write(`  Stale automatic evidence: ${stale.source_path} (${stale.reason})\n`);
+  }
 }
 
 function runTools(root, args) {
@@ -1762,6 +1935,16 @@ function runMemory(root, args) {
     const limit = Number.parseInt(optionValue(options, "--limit", "10"), 10);
     const results = searchMemory(root, query, limit);
     process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+    return 0;
+  }
+  if (action === "remove") {
+    const id = options.find((option) => !option.startsWith("--"));
+    if (!id) {
+      process.stderr.write("[mcpee] Usage: mcpee memory remove <entry-id>\n");
+      return 2;
+    }
+    removeMemory(root, id);
+    process.stdout.write(`[mcpee] Memory entry removed locally: ${id}\n`);
     return 0;
   }
   if (action !== "list") {
@@ -2431,7 +2614,8 @@ async function approveCopilotDataTransfer(projectRoot, plan, contextPackage = nu
     try {
       const contextLabel = contextPackage?.kind === "specifications"
         ? "Approved specifications"
-        : "Repomix package";
+        : contextPackage?.kind === "incremental-proposals" ? "Incremental proposal sources"
+          : "Repomix package";
       const answer = await askQuestion(terminal,
         `[mcpee] Send the task, ${conversationContext.length} recent chat turn(s), and selected local context to GitHub Copilot? It may read project files through approved tools. Workflow=${plan.workflow.id}; agent=${plan.agent.id}; memories=${plan.memory.length}; knowledge sources=${plan.knowledge.length}; CodeGraph matches=${plan.knowledge_graph.length}.${contextPackage ? ` ${contextPackage.kind === "grounded" ? `Grounded ${contextPackage.retrieval} context=${contextPackage.byteLength} bytes; estimated tokens=${contextPackage.estimatedTokens};` : `${contextLabel}=${contextPackage.byteLength} bytes;`} selected files (${contextPackage.files.length}):\n${contextPackage.files.map((file) => `  - ${file}`).join("\n")}.` : ""} Type "send" to continue [deny]: `,
       );
@@ -2529,6 +2713,10 @@ async function synchronizeAfterCopilotChanges(root, changedPaths, workflowId, op
     onValidation({ status: "blocked", reason: "Human approval for evidence and graph refresh was not granted." });
     return 1;
   }
+  const syncStartedAt = Date.now();
+  options.onProgress?.({ stage: "indexing", status: "indexing", attempt: 1 });
+  recordEvent(root, { event_name: "copilot.post_change_index.started",
+    attributes: { changed_path_count: changedPaths.length } });
   const result = (options.syncProject || syncProject)(root, {
     generateDocumentation: false, ...(canonicalValidation ? { discoverSpecifications: false } : {}),
   });
@@ -2552,11 +2740,16 @@ async function synchronizeAfterCopilotChanges(root, changedPaths, workflowId, op
     required: true,
     documentationOnly: !detectProjectCapabilities(root, readCatalog().catalog).has_code_signals,
   });
+  recordEvent(root, { event_name: "copilot.post_change_index.completed",
+    attributes: { duration_ms: Math.max(0, Date.now() - syncStartedAt),
+      source_failures: result.counts.failed, codegraph_status: codeGraph.status,
+      graphify_status: result.graphify?.status || "not-run" } });
   if (!["ready", "not-applicable"].includes(codeGraph.status) || result.counts.failed > 0 || result.graphify?.status === "failed") {
-    process.stderr.write(`[mcpee] Post-change sync incomplete: source failures=${result.counts.failed}; CodeGraph=${codeGraph.status}${codeGraph.error ? ` (${codeGraph.error})` : ""}; Graphify=${result.graphify?.status || "not-run"}${result.graphify?.error ? ` (${result.graphify.error})` : ""}. Run mcpee doctor for details.\n`);
+    process.stderr.write(`[mcpee] Post-change sync incomplete: source failures=${result.counts.failed}; CodeGraph=${codeGraph.status}${codeGraph.error ? ` (${codeGraph.error})` : ""}; Graphify=${result.graphify?.status || "not-run"}${result.graphify?.error ? ` (${result.graphify.error})` : ""}. Changed files were not rolled back; validation was not run. Inspect the changes and run mcpee doctor for details before retrying verification.\n`);
     onValidation({ status: "blocked", reason: "Post-change source, Graphify, or required CodeGraph synchronization failed." });
     return 1;
   }
+  options.onProgress?.({ stage: "validation", status: "starting", attempt: 1 });
   let workflowSpec = canonicalValidation
     ? `.mcpee/workflows/${workflowId}-${canonicalValidation.tasks_sha256}.json`
     : `.mcpee/workflows/${workflowId}.json`;
@@ -2597,6 +2790,9 @@ async function synchronizeAfterCopilotChanges(root, changedPaths, workflowId, op
     onValidation({ status: "blocked", reason: `Routed workflow specification is missing: ${workflowSpec}` });
     return 1;
   }
+  const validationStartedAt = Date.now();
+  recordEvent(root, { event_name: "copilot.post_change_checks.started",
+    attributes: { workflow_id: workflowId } });
   const validation = await (options.runWorkflow || runWorkflow)(root, workflowSpec, {
     ...(canonicalValidation ? { canonicalFeature: options.canonicalFeature } : {}),
     approveStep: canonicalValidation
@@ -2608,6 +2804,9 @@ async function synchronizeAfterCopilotChanges(root, changedPaths, workflowId, op
     beforeRun: options.beforeRun || printImpactPreflight,
     expectedWorkflowId: workflowId,
   });
+  recordEvent(root, { event_name: "copilot.post_change_checks.completed",
+    attributes: { workflow_id: workflowId, status: validation.status,
+      duration_ms: Math.max(0, Date.now() - validationStartedAt) } });
   if (canonicalValidation) {
     const current = require("../../spec-engine/src/phases").prepareImplementationValidation(root, options.canonicalFeature, { allowPending: true });
     if (JSON.stringify(current) !== JSON.stringify(canonicalValidation)) {
@@ -2751,13 +2950,20 @@ async function runCopilotCommand(root, args) {
   const inheritedParentId = process.env.MCPEE_PARENT_EVENT_ID || null;
   return withTelemetryContext({ trace_id: traceId, parent_id: inheritedParentId }, async () => {
     const startedAt = Date.now();
+    let requestedContextMode;
+    try {
+      const { packContext, groundContext } = runContextMode(args);
+      requestedContextMode = packContext ? "repomix-selected-sources"
+        : groundContext ? "grounded-local-evidence" : "routing-summary";
+    } catch (error) {
+      requestedContextMode = "invalid";
+    }
     const started = recordEvent(root, {
       source: "mcpee-cli",
       event_name: "mcpee.cli.run.started",
       attributes: {
         model_requested: optionValue(args, "--model", "auto"),
-        context_mode: args.includes("--ground-context") ? "grounded-local-evidence"
-          : args.includes("--pack-context") ? "repomix-selected-sources" : "routing-summary",
+        context_mode: requestedContextMode,
       },
       payload: { task },
     });
@@ -2790,12 +2996,12 @@ async function runCopilotCommand(root, args) {
   });
 }
 
-async function runBrownfield(root, args, { prepared = false } = {}) {
+async function runBrownfield(root, args, { prepared = false, incremental = false } = {}) {
   const requestedConcurrency = optionValue(args, "--concurrency", "auto");
-  const concurrency = requestedConcurrency === "auto" ? "auto" : Number(requestedConcurrency);
+  const concurrency = incremental ? 1 : requestedConcurrency === "auto" ? "auto" : Number(requestedConcurrency);
   const lastDomains = optionValue(args, "--last-domain", "").split(",").filter(Boolean);
   require("../../spec-engine/src/brownfield-authoring").brownfieldConcurrency(0, concurrency);
-  process.stdout.write(`[mcpee] Large brownfield discovery can take hours; ${concurrency === "auto" ? "automatic parallelism, up to 10" : concurrency} concurrent authoring session(s). Scope failures retain evidence; quota failures stop new scopes. A partial batch is not complete. Progress is reported every 30 seconds; activity alone does not prove progress.\n`);
+  process.stdout.write(`[mcpee] ${incremental ? "Incremental specification discovery" : "Large brownfield discovery"} can take hours; ${concurrency === "auto" ? "automatic parallelism, up to 10" : concurrency} concurrent authoring session(s). Scope failures retain evidence; quota failures stop new scopes. A partial batch is not complete. Progress is reported every 30 seconds; activity alone does not prove progress.\n`);
   if (!prepared) {
     const code = await runSync(root, { allowSourceFailures: true });
     if (code !== 0) return { status: "blocked", exitCode: code };
@@ -2804,7 +3010,9 @@ async function runBrownfield(root, args, { prepared = false } = {}) {
       throw new Error("Brownfield requires a healthy code graph for application sources; run mcpee init to resolve the reported tool/index blocker.");
     }
   }
-  process.stdout.write("[mcpee] Brownfield includes Copilot authoring of functional proposals from code plus related local documentation. This request authorizes source transfer and quota use, not implementation or approval.\n");
+  process.stdout.write(incremental
+    ? "[mcpee] Sync will propose functional changes from selected sources. Source transfer requires approval; proposals do not approve or implement requirements.\n"
+    : "[mcpee] Brownfield includes Copilot authoring of functional proposals from code plus related local documentation. This request authorizes source transfer and quota use, not implementation or approval.\n");
   const cancellation = new AbortController();
   const onHostMessage = message => {
     if (message?.type === "mcpee.cancel") cancellation.abort(new Error("MCPEE execution was cancelled by the host."));
@@ -2812,12 +3020,19 @@ async function runBrownfield(root, args, { prepared = false } = {}) {
   if (process.connected) process.on("message", onHostMessage);
   try {
     const result = await require("../../spec-engine/src/brownfield-authoring").authorBrownfield(root, {
-      authorized: true, model: optionValue(args, "--model", "auto"),
+      authorized: true, incremental, model: optionValue(args, "--model", "auto"),
+      ...(incremental ? { authorizeScope: (scope, plan, context) => {
+        const files = [...new Set([...scope.sources, ...scope.context_sources].map(source => source.path)
+          .concat(context?.files || []))];
+        const byteLength = [...scope.sources, ...scope.context_sources]
+          .reduce((total, source) => total + source.bytes, context?.byteLength || 0);
+        return approveCopilotDataTransfer(root, plan, { kind: "incremental-proposals", files, byteLength });
+      } } : {}),
       resumeSessionId: optionValue(args, "--resume-session"),
       concurrency, lastDomains,
       signal: cancellation.signal,
       onProgress: progress => {
-        process.stdout.write(`[mcpee] Brownfield ${progress.event}: ${progress.scope}; completed=${progress.completed}/${progress.total} failed=${progress.failed} active=${progress.active} pending=${progress.pending} concurrency=${progress.concurrency} elapsed=${Math.round(progress.elapsed_ms / 1000)}s; last-activity=${progress.last_activity_at}; report=${progress.report}\n`);
+        process.stdout.write(`[mcpee] ${incremental ? "Specification sync" : "Brownfield"} ${progress.event}: ${progress.scope}; completed=${progress.completed}/${progress.total} failed=${progress.failed} active=${progress.active} pending=${progress.pending} concurrency=${progress.concurrency} elapsed=${Math.round(progress.elapsed_ms / 1000)}s; last-activity=${progress.last_activity_at}; report=${progress.report}\n`);
         if (progress.error) process.stderr.write(`[mcpee] Scope ${progress.scope}: ${progress.error}; evidence saved. See batch status for continuation.\n`);
         if (process.connected && typeof process.send === "function") {
           process.send({ type: "mcpee-authoring-progress", stage: "brownfield", status: "authoring", attempt: 1,
@@ -2833,6 +3048,9 @@ async function runBrownfield(root, args, { prepared = false } = {}) {
     });
     process.stdout.write(`[mcpee] Brownfield ${result.status}; scopes=${result.scopes.length}; report=${result.report}; authority not granted.\n`);
     if (result.reason) process.stderr.write(`[mcpee] ${result.reason}\n`);
+    for (const source of result.blocked_sources || []) {
+      process.stderr.write(`[mcpee] Blocked source ${source.path}: ${source.reason}.${source.action ? ` ${source.action}` : ""}\n`);
+    }
     return result;
   } finally {
     if (process.connected) process.removeListener("message", onHostMessage);
@@ -2869,10 +3087,39 @@ async function runCopilotCommandInternal(root, args) {
     return 2;
   }
   const { packContext, groundContext } = contextMode;
-  const plan = routeTask(root, task);
+  let plan = resumeSessionId
+    ? routeTask(root, "Continue the approved implementation in this project")
+    : routeTask(root, task);
+  if (resumeSessionId) {
+    const recorded = require("../../execution-engine/src/recoverable-sessions")
+      .readSession(root, resumeSessionId).record;
+    const catalog = readCatalog().catalog;
+    const workflow = catalog.workflows.find(entry => entry.id === recorded.workflow_id);
+    const agent = catalog.agents.find(entry => entry.id === recorded.agent_id);
+    if (!workflow || !agent) {
+      process.stderr.write("[mcpee] Resume blocked: the recorded workflow or agent is no longer installed.\n");
+      return 1;
+    }
+    plan = {
+      ...plan,
+      workflow,
+      agent,
+      functional_specification: null,
+      approved_specs: [],
+      reconciliation: null,
+    };
+  }
   printImpactPreflight(plan.impact_preflight);
   let contextPackage = null;
-  if (groundContext) {
+  if (plan.functional_specification?.reconciliation) {
+    try {
+      contextPackage = prepareReconciliationContext(root, task, plan);
+    } catch (error) {
+      process.stderr.write(`[mcpee] Could not prepare decision reconciliation context: ${error.message}\n`);
+      return 1;
+    }
+  } else if (groundContext && !plan.impact_preflight.stale_sources?.length &&
+      (plan.workflow.id !== "repository-maintenance" || args.includes("--ground-context"))) {
     const maxTokens = Number.parseInt(optionValue(args, "--context-tokens", "4000"), 10);
     if (!Number.isInteger(maxTokens) || maxTokens < 128 || maxTokens > 32_000) {
       process.stderr.write("[mcpee] --context-tokens must be an integer between 128 and 32000.\n");
@@ -2882,6 +3129,7 @@ async function runCopilotCommandInternal(root, args) {
       const grounded = await searchGroundedContext(root, task, {
         maxTokens,
         allowLexicalFallback: true,
+        excludeSourcePrefixes: plan.context_excluded_source_prefixes || [],
       });
       contextPackage = {
         kind: "grounded",
@@ -2915,8 +3163,15 @@ async function runCopilotCommandInternal(root, args) {
       process.stderr.write(`[mcpee] Grounded context includes lexical fallback${reason ? `: ${reason}` : " for sources without current vectors"}. Run \`mcpee knowledge embeddings setup\` for semantic retrieval when appropriate.\n`);
     }
   } else {
+    const staleImpact = plan.impact_preflight.stale_sources?.length > 0;
+    if (staleImpact) {
+      process.stderr.write("[mcpee] Grounded retrieval skipped because automatic impact evidence is stale; run mcpee sync to restore it. Remaining routing context is still available.\n");
+    }
     recordEvent(root, { event_name: "context.layer.completed",
-      attributes: { layer: "knowledge.grounding", consulted: false, outcome: "skipped", reason: "Additional grounded retrieval disabled for this execution; routing evidence remains in the prompt." } });
+      attributes: { layer: "knowledge.grounding", consulted: false, outcome: "skipped",
+        reason: staleImpact ? "Automatic impact evidence is stale; avoid retrieving unverified indexed context."
+          : groundContext ? "Repository-only maintenance uses explicit sources and direct Git inspection; use --ground-context to opt in."
+          : "Additional grounded retrieval disabled for this execution; routing evidence remains in the prompt." } });
   }
   try {
     contextPackage = prepareApprovedSpecContext(root, plan, contextPackage);
@@ -2941,6 +3196,17 @@ async function runCopilotCommandInternal(root, args) {
   };
   if (process.connected) process.on("message", onHostMessage);
   const executionAttemptStartedAt = Date.now();
+  const reportProgress = (progress) => {
+    if (progress.stage === "privacy" && progress.status === "redacted") {
+      process.stderr.write("[mcpee] Privacy notice: pattern-matched sensitive values were redacted before Copilot submission; original files were not changed.\n");
+    }
+    if (typeof process.send === "function" && process.connected) {
+      process.send({ type: "mcpee-authoring-progress", ...progress }, (error) => {
+        if (error) recordEvent(root, { event_name: "copilot.progress.delivery.failed",
+          attributes: { error: error.message } });
+      });
+    }
+  };
   try {
     delete process.env.MCPEE_APPROVAL_BROKER_URL;
     delete process.env.MCPEE_APPROVAL_BROKER_TOKEN;
@@ -2951,6 +3217,7 @@ async function runCopilotCommandInternal(root, args) {
       contextPackage,
       impactPreflight: plan.impact_preflight,
       model,
+      originTaskSha: process.env.MCPEE_MCP_ORIGINAL_TASK_SHA256,
       ...(resumeSessionId ? { resumeSessionId } : {}),
       interactive: (process.stdin.isTTY && process.stdout.isTTY) ||
         Boolean(INITIAL_APPROVAL_BROKER.url && INITIAL_APPROVAL_BROKER.token),
@@ -2968,6 +3235,12 @@ async function runCopilotCommandInternal(root, args) {
       ].join("\n")),
       approveSpecificationRevision: revision => approveMaintenance("specification-revision", [
         `Replace the proposed specification ${revision.feature} with the validated candidate?`,
+        ...(revision.reconciliationPreview ? [
+          `Resolved ${revision.reconciliationPreview.id}: ${revision.reconciliationPreview.answer}`,
+          "Exact new requirements to review:",
+          ...revision.reconciliationPreview.targets.map(target => `  ${target.use_case_id}: ${target.requirement}`),
+          "The decision register remains unchanged. This confirmation does not approve the specification.",
+        ] : []),
         `Verified archive already created: ${revision.archive_path}.`,
         `Archive manifest file SHA-256: ${revision.archive_manifest_sha256}; artifact inventory SHA-256: ${revision.archive_sha256}; included files: ${revision.artifacts.length}; changed artifacts SHA-256: ${revision.sha256}.`,
         `Files preserved: ${revision.artifacts.map(file => file.path).join(", ")}.`,
@@ -2978,22 +3251,12 @@ async function runCopilotCommandInternal(root, args) {
         ] : []),
         "Confirming allows only proposal replacement using this verified archive; it does not approve the specification or authorize implementation.",
       ].join("\n")),
-      onProgress: (progress) => {
-        if (typeof process.send === "function" && process.connected) {
-          process.send({ type: "mcpee-authoring-progress", ...progress }, (error) => {
-            if (error) recordEvent(root, { event_name: "copilot.progress.delivery.failed",
-              attributes: { error: error.message } });
-          });
-        }
-      },
+      onProgress: reportProgress,
     });
   } catch (error) {
-    const events = readEvents(root);
-    const taskHash = crypto.createHash("sha256").update(task).digest("hex");
-    const executionEvent = events.findLast((event) =>
-      event.event_name === "copilot.execution.completed" &&
-      event.attributes?.task_sha256 === taskHash &&
-      Date.parse(event.timestamp) >= executionAttemptStartedAt - 1000);
+    process.stderr.write(`[mcpee] Copilot execution failed: ${redact(error.message)}\n`);
+    const telemetrySummary = summarizeRunTelemetry(root, task, null, executionAttemptStartedAt);
+    const executionEvent = telemetrySummary.executionEvent;
     const failedExecution = {
       sessionId: typeof executionEvent?.session_id === "string" ? executionEvent.session_id : null,
       changedPaths: Array.isArray(executionEvent?.attributes?.changed_paths)
@@ -3006,6 +3269,7 @@ async function runCopilotCommandInternal(root, args) {
       process.stderr.write(`[mcpee] Copilot failed after changing ${failedExecution.changedPaths.length} project file(s); attempting approved post-change synchronization.\n`);
       try {
         await synchronizeAfterCopilotChanges(root, failedExecution.changedPaths, plan.workflow.id, {
+          onProgress: reportProgress,
           ...(plan.specification_workspace?.requested_stage === "implementation" &&
             plan.specification_workspace.features?.length === 1
             ? { canonicalFeature: plan.specification_workspace.features[0].id } : {}),
@@ -3027,7 +3291,7 @@ async function runCopilotCommandInternal(root, args) {
       plan,
       execution: failedExecution,
       postChange,
-      events: readEvents(root),
+      telemetrySummary,
     });
     printRunReport(report);
     if (failedExecution.sessionId) {
@@ -3055,6 +3319,7 @@ async function runCopilotCommandInternal(root, args) {
     process.stdout.write(`[mcpee] Copilot changed ${result.changedPaths.length} project file(s): ${result.changedPaths.join(", ")}\n`);
     try {
       exitCode = await synchronizeAfterCopilotChanges(root, result.changedPaths, plan.workflow.id, {
+        onProgress: reportProgress,
         ...(plan.specification_workspace?.requested_stage === "implementation" &&
           plan.specification_workspace.features?.length === 1
           ? { canonicalFeature: plan.specification_workspace.features[0].id } : {}),
@@ -3071,7 +3336,7 @@ async function runCopilotCommandInternal(root, args) {
     plan,
     execution: result,
     postChange,
-    events: readEvents(root),
+    telemetrySummary: summarizeRunTelemetry(root, task, result.sessionId),
   });
   printRunReport(report);
   if (args.includes("--chat-json")) {
@@ -3129,7 +3394,7 @@ function runObserve(root, args) {
     if (event.event_name === "routing.plan.created") {
       outcomes.routing.plans += 1;
       if (attributes.fallback === true) outcomes.routing.fallbacks += 1;
-      if (attributes.impact_preflight_status && attributes.impact_preflight_status !== "ready") {
+      if (attributes.impact_preflight_status && !["ready", "not-required"].includes(attributes.impact_preflight_status)) {
         outcomes.routing.impact_preflight_unready += 1;
       }
       for (const key of ["memory_candidates", "knowledge_candidates", "knowledge_graph_candidates", "unified_graph_candidates", "codegraph_candidates", "available_tools"]) {
@@ -3404,6 +3669,26 @@ async function runCommand(args) {
   }
   const root = projectRoot(rest);
   if (command === "init") {
+    const statePath = path.join(root, ".mcpee", "state", "project.json");
+    const existingState = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : null;
+    const configuredMode = require("../../source-engine/src/sync").parseConfig(root).projectMode;
+    let startup = existingState?.startup;
+    if (startup && (!["greenfield", "brownfield"].includes(startup.mode) ||
+        !["pending", "completed"].includes(startup.status))) {
+      throw new Error("Invalid project startup state; refusing to repeat authoring.");
+    }
+    if (!existingState) {
+      const capabilities = detectProjectCapabilities(root, readCatalog().catalog);
+      if (capabilities.scan.limit_reached) {
+        throw new Error("Project scan was incomplete; resolve the scan limit before initialization.");
+      }
+      const hasCode = capabilities.startup_code_evidence_files.length > 0;
+      startup = { mode: hasCode ? "brownfield" : "greenfield", status: "pending" };
+      if (configuredMode && configuredMode !== startup.mode) {
+        process.stderr.write(`[mcpee] project.mode is ignored for startup; detected ${startup.mode} from project code.\n`);
+      }
+    }
+    const pendingStartup = startup?.status === "pending";
     let embeddingProfile;
     let initialAgents;
     try {
@@ -3432,6 +3717,7 @@ async function runCommand(args) {
     const result = initializeProject(root, {
       refreshRuntime,
       refreshApprovalHook,
+      ...(!existingState ? { startupMode: startup.mode } : {}),
       ...(initialAgents ? { initialAgents } : {}),
     });
     process.stdout.write(`[mcpee] Capabilities configured: ${result.catalog.capabilities.assets.agents.join(", ") || "none"}.\n`);
@@ -3461,9 +3747,9 @@ async function runCommand(args) {
       mcpConfigFormat: optionValue(rest, "--mcp-config", "auto"),
     });
     startStep(5, "Synchronizing local sources, evidence and documentation");
-    const sync = syncProject(root);
+    const sync = syncProject(root, { discoverSpecifications: !(pendingStartup && startup.mode === "greenfield") });
     const brownfieldProposal = sync.specifications;
-    const specificationScopes = result.catalog.capabilities.has_code_signals
+    const specificationScopes = pendingStartup && startup.mode === "brownfield"
       ? require("../../spec-engine/src/scopes").buildSpecificationScopes(root)
       : null;
     process.stdout.write(`[mcpee] Project workspace: ${sync.documentation.workspace?.path || refreshWorkspaceIndex(root).path}; next steps: mcpee specs status.\n`);
@@ -3496,6 +3782,7 @@ async function runCommand(args) {
     process.stdout.write(`[mcpee] Project files configured at ${root}\n`);
     process.stdout.write(`Created ${result.created.length} paths; updated ${result.updated.length} MCPEE-managed files; preserved ${result.preserved.length} existing files.\n`);
     process.stdout.write(`[mcpee] Copilot catalog: ${result.catalog.counts.created} created, ${result.catalog.counts.updated} updated, ${result.catalog.counts.preserved} preserved.\n`);
+    reportCatalogConflicts(result.catalog.conflicts);
     const technologies = result.catalog.capabilities.detected_technologies.map(({ id }) => id);
     process.stdout.write(`[mcpee] Detected stack: ${technologies.join(", ") || "no supported signals; general-purpose assets only"}.\n`);
     process.stdout.write(`[mcpee] Provisioned capabilities: ${result.catalog.capabilities.assets.agents.length} agents, ${result.catalog.capabilities.assets.skills.length} skills, ${result.catalog.capabilities.assets.workflows.length} workflows, ${result.catalog.capabilities.assets.technical_guidance.length} technical guides, ${result.catalog.capabilities.assets.templates.length} templates available.\n`);
@@ -3516,6 +3803,8 @@ async function runCommand(args) {
       process.stdout.write(`[mcpee] Brownfield evidence inventories ${brownfieldProposal.status}: ${brownfieldProposal.domainCount} candidate domains; ${brownfieldProposal.proposals.length} documents; sources=${brownfieldProposal.sourceCount}. Extraction detail: ${brownfieldProposal.indexPath}. None are approved.\n`);
       const coverage = brownfieldProposal.coverage;
       process.stdout.write(`[mcpee] Automatic brownfield extraction: observations=${coverage.observations}, declared-tests=${coverage.declared_tests}, associated-assertions=${coverage.associated_assertions}; excluded-sources=${coverage.excluded_sources.length}, unsupported-implementation-files=${coverage.implementation_recognition.unsupported.length}. Coverage and gaps are recorded in ${brownfieldProposal.indexPath} and .mcpee/specs/latest.json. No extra discovery command is needed.\n`);
+    } else if (brownfieldProposal.status === "not-requested") {
+      process.stdout.write("[mcpee] Brownfield specification discovery skipped for greenfield startup.\n");
     } else {
       process.stdout.write("[mcpee] Brownfield specification discovery skipped: no eligible source evidence was indexed.\n");
     }
@@ -3528,7 +3817,7 @@ async function runCommand(args) {
         process.stderr.write(`[mcpee] Brownfield scope blocked: ${source.path} (${source.reason})${source.action ? ` - ${source.action}` : ""}\n`);
       }
       process.stdout.write(rest.includes("--prepare-only")
-        ? "[mcpee] Local preparation only: no model was run and no functional specification was authored. Run mcpee brownfield to complete authoring.\n"
+        ? "[mcpee] Local preparation only: no model was run and no functional specification was authored. Run mcpee init without --prepare-only to complete startup; mcpee brownfield can also author explicitly.\n"
         : "[mcpee] Local preparation finished; automatic brownfield proposal authoring follows after readiness checks.\n");
     }
     if (workflowSpecs.status === "ready") {
@@ -3590,9 +3879,22 @@ async function runCommand(args) {
       }
       process.stdout.write(`[mcpee] Brownfield complete: ${authored.scopes.length} source-bound scopes authored or preserved. Proposals: docs/specifications/proposed/; report=${authored.report}. No requirements were approved.\n`);
     }
-    process.stdout.write(rest.includes("--prepare-only")
+    if (pendingStartup && !(rest.includes("--prepare-only") && specificationScopes)) {
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (state.startup?.status !== "pending" || state.startup.mode !== startup.mode) {
+        throw new Error("Project startup state changed during initialization; refusing to mark it complete.");
+      }
+      state.startup.status = "completed";
+      state.startup.completed_at = new Date().toISOString();
+      writeGeneratedJson(root, ".mcpee/state/project.json", state);
+    }
+    process.stdout.write(rest.includes("--prepare-only") && specificationScopes
       ? "[mcpee] LOCAL PREPARATION COMPLETE - tools and indexes are ready; functional brownfield authoring is pending.\n"
-      : "[mcpee] SETUP COMPLETE - required tools, indexes and requested functional proposals are ready.\n");
+      : pendingStartup && startup.mode === "greenfield"
+        ? "[mcpee] SETUP COMPLETE - required tools and indexes are ready; no brownfield proposals were authored.\n"
+        : specificationScopes
+          ? "[mcpee] SETUP COMPLETE - required tools, indexes and requested functional proposals are ready.\n"
+          : "[mcpee] SETUP COMPLETE - existing startup was not repeated; tools and indexes are ready.\n");
     return 0;
   }
   if (command === "trace") return runTrace(root, rest);
@@ -3616,6 +3918,14 @@ async function runCommand(args) {
   if (command === "learn") return runLearning(root, rest);
   if (command === "tasks") return runTasks(root, rest);
   if (command === "route") return runRoute(root, rest);
+  if (command === "repo-status") {
+    if (rest.length !== 0 && !(rest.length === 2 && rest[0] === "--project" && rest[1] && !rest[1].startsWith("--"))) {
+      throw new Error("Usage: mcpee repo-status [--project <path>]");
+    }
+    const result = await require("../../core/src/repository-status").inspectRepository(root);
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return 0;
+  }
   if (command === "run") return await runCopilotCommand(root, rest);
   if (command === "explain") return runExplain(root, rest);
   if (command === "rebuild") return await runRebuild(root);
@@ -3628,7 +3938,7 @@ async function runCommand(args) {
   }
   if (command === "status") return runStatus(root);
   if (command === "doctor") return runDoctor(root);
-  if (command === "sync") return runSync(root);
+  if (command === "sync") return runSync(root, { generateProposals: !rest.includes("--index-only") });
   process.stderr.write(`[mcpee] Unknown command: ${command}\n`);
   printHelp();
   return 2;

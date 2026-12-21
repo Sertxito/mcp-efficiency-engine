@@ -32,13 +32,20 @@ proposals and the enabled embedding profile. When the impact preflight reports
 missing or stale evidence, run `sync` first; state-changing steps stay blocked
 until the preflight is ready.
 
+Unchanged sources are still read and their derived artifacts checked for
+ownership and checksum consistency. The lexical index and unified graph are
+rebuilt across the full inventory, so a warm sync still scales with project
+size. Specification transitions refresh canonical retrieval without
+re-rendering the capability catalog or changing Graphify state; use `mcpee
+sync` when those independent outputs also need refreshing.
+
 ## What sync processes
 
 - Discovers supported text sources and classifies them with the processor
   categories in `catalog/source-processors/processors.json`. Normalized content
   and extracted metadata are checksum-linked in traceability records.
 - Processes UTF-8 text files up to 2 MiB, ignores common generated/dependency
-  folders and secret files, and never follows symbolic links.
+  folders including `.next`, and secret files, and never follows symbolic links.
 - Rebuilds derived files whose checksums no longer match when they are
   recognized as MCPEE-owned; unrecognized artifacts are preserved.
 - Indexes plain-text logs and JSONL/NDJSON sources as log evidence.
@@ -50,6 +57,12 @@ until the preflight is ready.
   explicitly rather than becoming citation evidence. Damaged MCPEE-owned cached
   conversions are retried on sync; changed normalized hashes make older
   proposals stale and require review, never automatic approval.
+- Routing reports stale automatically selected impact evidence as partial or
+  unavailable and omits the affected results. Default grounded retrieval is
+  skipped for that run when the impact preflight is stale. Standalone knowledge
+  searches and context also omit changed or deleted sources before the next sync;
+  synchronize to index changed or newly added content. Explicitly named paths
+  and per-write impact checks remain strict.
 - Applies heuristic redaction to normalized content; treat it as project data.
 
 **Multiple repositories.** One MCPEE workspace can include several nested
@@ -69,7 +82,21 @@ project root.
 
 `mcpee run` uses the same grounded retrieval by default (see
 [Copilot execution](COPILOT-EXECUTION.md#context-sent-to-copilot)). The token
-limit is an approximate character-based budget.
+limit is an approximate character-based budget. Retrieval checks indexed source
+freshness against local file metadata and falls back to a checksum when the
+index lacks freshness metadata, so stale excerpts are not returned between a
+source change and the next sync.
+
+For a direct application-start request, an incidental mention of errors does
+not by itself select bug fixing. Approved specification bundles not named by
+the request are excluded from routing and grounded retrieval; explicitly named
+contracts remain available. This startup rule does not apply when the request
+also asks to diagnose, fix or implement a change.
+
+Routing does not require CodeGraph for workflows that do not search source
+symbols. If its local index is unavailable, the route reports that evidence as
+unavailable and continues with applicable local evidence; an explicit symbol
+search still fails with an actionable index requirement.
 
 ## Optional semantic embeddings
 
@@ -127,7 +154,7 @@ An enabled profile alone does not prove that a later refresh succeeded. Check
 | Graph | Source | Location |
 |---|---|---|
 | Unified evidence graph | MCPEE, from sources, categories, artifacts, headings and code symbols with line/checksum evidence | `.mcpee/graphs/unified/` |
-| CodeGraph (required) | Pinned local CodeGraph package; built by `init`, updated by `sync` | `.codegraph/` |
+| CodeGraph (workflow-dependent) | Pinned local CodeGraph package; built by `init`, updated by `sync` | `.codegraph/` |
 | Graphify AST graph (optional) | Project-local Graphify in `--code-only` mode; no remote model | `.mcpee/graphs/graphify/` |
 
 CodeGraph 1.6.2 accepts only a single directory name in `CODEGRAPH_DIR`, so
@@ -137,6 +164,17 @@ Graphify run with telemetry, update checks, runtime fallback downloads and file
 watching disabled. When Graphify is absent, sync reports it unavailable without
 installing it; Graphify failures make sync incomplete. MCPEE does not install
 Graphify's global agent integration or use its model-based extraction.
+
+CodeGraph enriches routing with symbol-level source search; it is not a global
+prerequisite for the MCPEE core.
+Repository maintenance, knowledge ingestion, execution/asset evaluation,
+close-loop review, documentation-only projects and structured specification
+authoring report CodeGraph as not applicable and can continue without its
+index. Other routes report CodeGraph as unavailable and continue with available
+lexical and unified evidence; requests explicitly requiring symbol search remain
+blocked. State-changing work still requires a ready impact preflight and fresh
+per-target checksums, so missing or stale unified evidence continues to block
+changes.
 
 **Unified graph edges** are deliberately conservative and source-derived:
 
@@ -182,6 +220,7 @@ are not treated as missing workspace files.
 | `mcpee memory add --kind <kind> --text <text> [--source <path>]` | Stores an explicit memory linked to an existing project-relative file. |
 | `mcpee memory list [--kind <kind>]` | Lists memories. |
 | `mcpee memory search --query <text>` | Retrieves relevant memories and reports whether each source still matches its recorded checksum. |
+| `mcpee memory remove <entry-id>` | Removes a memory from retrieval while retaining a content-free deletion marker in the local append-only log. |
 
 MCPEE never infers or promotes prompts into durable memory. Learning proposals
 become memory only after explicit human approval (see

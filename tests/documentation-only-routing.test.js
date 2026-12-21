@@ -79,7 +79,7 @@ test("documentation sync and doctor succeed without starting CodeGraph or erasin
   const mcpConfig = JSON.parse(fs.readFileSync(path.join(root, ".mcp.json"), "utf8"));
   assert.ok(mcpConfig.mcpServers.mcpee);
   assert.equal(mcpConfig.mcpServers["mcpee-codegraph"], undefined);
-  const sync = spawnSync(process.execPath, [cli, "sync", "--project", root], { encoding: "utf8" });
+  const sync = spawnSync(process.execPath, [cli, "sync", "--index-only", "--project", root], { encoding: "utf8" });
   assert.equal(sync.status, 0, sync.stderr);
   assert.match(sync.stdout, /CodeGraph not applicable/);
   assert.equal(fs.readFileSync(path.join(root, ".mcpee/state/codegraph.json"), "utf8"), before);
@@ -91,7 +91,9 @@ test("documentation sync and doctor succeed without starting CodeGraph or erasin
   const codeDoctor = spawnSync(process.execPath, [cli, "doctor", "--project", root], { encoding: "utf8" });
   assert.equal(codeDoctor.status, 1);
   assert.match(codeDoctor.stderr, /Required CodeGraph index healthy/);
-  assert.throws(() => routeTask(root, "Review architecture"), /CodeGraph is required/);
+  const architecturePlan = routeTask(root, "Review architecture");
+  assert.equal(architecturePlan.knowledge_graph_status.codegraph, "unavailable");
+  assert.throws(() => routeTask(root, "Search CodeGraph for symbols"), /requires CodeGraph symbol search/);
 });
 
 test("documentation provenance still blocks routing when actual requirements drift", (t) => {
@@ -101,17 +103,22 @@ test("documentation provenance still blocks routing when actual requirements dri
     /Source changed after sync/);
 });
 
-test("upgrades deliver the no-Git contract while preserving existing project instructions", (t) => {
+test("upgrades preserve customized contracts and report conflicts", (t) => {
   const root = fixture(t);
   const instructions = path.join(root, ".github/copilot-instructions.md");
   const existing = "# Owner instructions\n\nPreserve the business terminology.\n";
   fs.writeFileSync(instructions, existing);
   const contract = path.join(root, ".github/instructions/mcpee-catalog.instructions.md");
-  fs.writeFileSync(contract, fs.readFileSync(contract, "utf8").replace(
-    /Git is optional[\s\S]*?Keep source provenance, phase approvals and validation intact\.\n/, ""));
+  const original = fs.readFileSync(contract, "utf8");
+  assert.match(original, /Git is optional/);
+  assert.match(original, /do not require CodeGraph health/);
+  const customized = original.replace(
+    /Git is optional[\s\S]*?Keep source provenance, phase approvals and validation intact\.\n/, "");
+  assert.notEqual(customized, original);
+  fs.writeFileSync(contract, customized);
   initializeProject(root, { refreshRuntime: true });
-  renderCatalog(root);
+  const refreshed = renderCatalog(root);
   assert.equal(fs.readFileSync(instructions, "utf8"), existing);
-  assert.match(fs.readFileSync(contract, "utf8"), /Git is optional/);
-  assert.match(fs.readFileSync(contract, "utf8"), /do not require CodeGraph health/);
+  assert.equal(fs.readFileSync(contract, "utf8"), customized);
+  assert.ok(refreshed.conflicts.includes(".github/instructions/mcpee-catalog.instructions.md"));
 });

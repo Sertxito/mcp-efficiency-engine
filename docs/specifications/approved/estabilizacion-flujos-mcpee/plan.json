@@ -1,0 +1,83 @@
+{
+  "title": "Estabilizar autorizacion y continuidad de flujos",
+  "specification_sha256": "007ad0660bb33d2f3b48c4143aeb7d5765ce21bac238367afbb631059e85c6e6",
+  "design": [
+    {
+      "id": "DESIGN-001",
+      "description": "Reproducir la cancelacion de aprobacion en VS Code, corregir la causa demostrada y ofrecer recuperacion visible sin autorizar acciones ni repetir efectos inciertos.",
+      "use_cases": [
+        "UC-001",
+        "UC-004"
+      ],
+      "paths": [
+        "packages/mcp-server/src/server.js",
+        "packages/execution-engine/src/recoverable-sessions.js",
+        "tests/mcp-server.test.js",
+        "tests/recoverable-sessions.test.js",
+        "docs/COPILOT-EXECUTION.md"
+      ]
+    },
+    {
+      "id": "DESIGN-002",
+      "description": "Identificar solicitudes operativas por su intencion principal, seleccionar contratos aplicables y prescindir de CodeGraph solo donde no sea necesario.",
+      "use_cases": [
+        "UC-002",
+        "UC-003"
+      ],
+      "paths": [
+        "packages/routing-engine/src/route.js",
+        "packages/spec-engine/src/intent.js",
+        "packages/cli/src/cli.js",
+        "tests/workflow-catalog-routing.test.js",
+        "tests/project.test.js",
+        "docs/KNOWLEDGE.md"
+      ]
+    },
+    {
+      "id": "DESIGN-003",
+      "description": "Distinguir evidencia solicitada, usada y no verificada en telemetria, cierre y documentacion, manteniendo las validaciones reales pendientes.",
+      "use_cases": [
+        "UC-004",
+        "UC-005"
+      ],
+      "paths": [
+        "packages/cli/src/cli.js",
+        "packages/execution-engine/src/run-report.js",
+        "tests/project.test.js",
+        "tests/workflow-health.test.js",
+        "tests/unified-specification-workflow.test.js",
+        "docs/ARCHITECTURE.md",
+        "docs/OBSERVABILITY.md"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "id": "CHECK-001",
+      "command": "node --test --test-concurrency=2 tests/mcp-server.test.js tests/recoverable-sessions.test.js tests/workflow-catalog-routing.test.js tests/workflow-health.test.js",
+      "expected": "Las regresiones locales de autorizacion, recuperacion, routing y catalogo pasan sin autorizar acciones indebidamente."
+    },
+    {
+      "id": "CHECK-002",
+      "command": "node --test --test-concurrency=2 tests/project.test.js tests/unified-specification-workflow.test.js",
+      "expected": "Las comprobaciones de integracion, cierre y ciclo canonico pasan; cualquier fallo o prueba omitida se comunica."
+    },
+    {
+      "id": "CHECK-003",
+      "command": "Comprobar el flujo de autorizacion en VS Code real con una accion local segura y aprobacion explicita.",
+      "expected": "Se observa la presentacion y el resultado del dialogo; si no es posible observarlo, la validacion permanece pendiente.",
+      "kind": "manual"
+    }
+  ],
+  "risks": [
+    {
+      "description": "La causa de la cancelacion observada en VS Code no esta identificada; reproducirla antes de cambiar el protocolo y no afirmar exito sin prueba real.",
+      "requires_approval": false
+    },
+    {
+      "description": "Un bloqueo de admision puede pertenecer a un proceso activo; no retirar bloqueos ni repetir acciones cuando exista incertidumbre.",
+      "requires_approval": false
+    }
+  ],
+  "open_questions": []
+}

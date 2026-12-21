@@ -5,6 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { recordEvent } = require("../../core/src/telemetry");
+const { isCurrentSourceDocument } = require("./source-freshness");
 
 const MODEL = "embeddinggemma";
 const BGE_MODEL = "BAAI/bge-m3";
@@ -627,7 +628,7 @@ function currentDocuments(projectRoot) {
   if (index.generated_by !== "mcpee" || !Array.isArray(index.documents)) {
     throw new Error(`Invalid or non-MCPEE knowledge index: ${file}`);
   }
-  return index.documents;
+  return index.documents.filter((document) => isCurrentSourceDocument(projectRoot, document));
 }
 
 async function buildEmbeddingIndex(projectRoot, options = {}) {
@@ -728,7 +729,12 @@ async function searchGroundedContextInternal(projectRoot, query, options = {}) {
   if (!Number.isInteger(maxTokens) || maxTokens < 128 || maxTokens > 32_000) {
     throw new Error("maxTokens must be an integer between 128 and 32000");
   }
-  const docs = currentDocuments(projectRoot);
+  const excludedPrefixes = options.excludeSourcePrefixes ?? [];
+  if (!Array.isArray(excludedPrefixes) || excludedPrefixes.some(prefix => typeof prefix !== "string" || !prefix)) {
+    throw new Error("excludeSourcePrefixes must be an array of nonempty source path prefixes");
+  }
+  const docs = currentDocuments(projectRoot).filter(document =>
+    !excludedPrefixes.some(prefix => document.source_path.startsWith(prefix)));
   const profile = projectEmbeddingProfile(projectRoot) ||
     (loadFreshChunks(projectRoot, docs).length ? "light" : null);
   const freshChunks = profile === "bge-m3"

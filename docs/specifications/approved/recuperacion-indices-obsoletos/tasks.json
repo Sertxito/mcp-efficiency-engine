@@ -1,0 +1,43 @@
+{
+  "title": "Corregir evidencia automatica obsoleta",
+  "specification_sha256": "abe1b09ddddf59d2a956a3ae11068e382141eaec6b05546646fb82907d812dab",
+  "plan_sha256": "acf032349f8eafb7b74e30befb9eba6fc3813ae4505d3cd8bb435abc173f4db9",
+  "tasks": [
+    {
+      "id": "TASK-001",
+      "description": "Excluir artefactos .next y distinguir evidencia automatica obsoleta de objetivos explicitamente solicitados.",
+      "use_cases": [
+        "UC-001"
+      ],
+      "paths": [
+        "packages/source-engine/src/sync.js",
+        "packages/routing-engine/src/route.js",
+        "packages/knowledge-engine/src/unified.js",
+        "tests/source-sync-optimization.test.js",
+        "tests/workflow-catalog-routing.test.js"
+      ],
+      "depends_on": [],
+      "checks": [
+        "CHECK-001"
+      ]
+    },
+    {
+      "id": "TASK-002",
+      "description": "Documentar la exclusion y la informacion de evidencia obsoleta.",
+      "kind": "documentation",
+      "use_cases": [
+        "UC-001"
+      ],
+      "paths": [
+        "docs/KNOWLEDGE.md"
+      ],
+      "depends_on": [
+        "TASK-001"
+      ],
+      "checks": [
+        "CHECK-001"
+      ]
+    }
+  ],
+  "open_questions": []
+}

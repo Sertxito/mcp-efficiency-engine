@@ -129,6 +129,9 @@ function detectProjectCapabilities(projectRoot, catalog) {
   };
   const matchingFiles = (pattern) => files.filter((file) => pattern.test(file));
   const codeEvidenceFiles = matchingFiles(/\.(?:[cm]?[jt]sx?|vue|pyi?|cs|fs|vb|go|rs|java|kt|kts|swift|rb|php|c|cc|cpp|h|hh|hpp|scala|dart|ex|exs|erl|hrl|lua|pl|pm|r|hs|clj|cljs|cljc|ml|mli|fsi|fsx|sh|mm)$/i);
+  const startupCodeEvidenceFiles = [...new Set([...codeEvidenceFiles,
+    ...matchingFiles(/\.(?:m|ps1|sql|tf|bicep|html|css|scss)$/i)])]
+    .sort((left, right) => left.localeCompare(right));
 
   const dotnetFiles = matchingFiles(/\.(?:csproj|fsproj|vbproj|sln|slnx)$/i);
   for (const file of dotnetFiles) {
@@ -276,6 +279,7 @@ function detectProjectCapabilities(projectRoot, catalog) {
     has_code_signals: codeEvidenceFiles.length > 0 || packageFiles.length > 0,
     code_evidence_files: [...new Set([...codeEvidenceFiles, ...packageFiles])]
       .sort((left, right) => left.localeCompare(right)),
+    startup_code_evidence_files: startupCodeEvidenceFiles,
     status: detected.length
       ? (scan.limitReached ? "detected-partial-scan" : "detected")
       : (scan.limitReached ? "no-stack-signals-partial-scan" : "no-stack-signals-detected"),

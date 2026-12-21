@@ -1,0 +1,108 @@
+{
+  "language": "es",
+  "title": "Recuperacion de indices obsoletos",
+  "slug": "recuperacion-indices-obsoletos",
+  "summary": "Evitar que evidencia automatica obsoleta impida iniciar tareas sin modificar archivos, conservando controles.",
+  "scope": [
+    "Excluir directorios generados .next de futuras indexaciones.",
+    "Informar de evidencia automatica obsoleta y permitir continuar tareas sin cambios en archivos, conservando las verificaciones explicitas."
+  ],
+  "non_goals": [
+    "No modificar proyectos de prueba ni borrar archivos o caches.",
+    "No relajar aprobaciones, instalar, desplegar o publicar automaticamente.",
+    "La visibilidad de aprobaciones en VS Code requiere una prueba independiente."
+  ],
+  "actors": [
+    {
+      "id": "ACT-001",
+      "name": "Persona usuaria",
+      "goal": "Iniciar tareas locales sin bloqueos causados por evidencia automatica obsoleta."
+    }
+  ],
+  "use_cases": [
+    {
+      "id": "UC-001",
+      "slug": "continuar-con-indice-obsoleto",
+      "title": "Continuar una tarea local con evidencia obsoleta",
+      "actor": "ACT-001",
+      "goal": "Continuar una tarea sin cambios en archivos y conocer la evidencia no disponible.",
+      "dependencies": [],
+      "open_questions": [],
+      "basis": "documented",
+      "trigger": "La persona solicita arrancar una aplicacion local.",
+      "preconditions": [
+        "El indice contiene un resultado automatico que ya no existe."
+      ],
+      "main_flow": [
+        "MCPEE identifica la evidencia automatica obsoleta y comunica su indisponibilidad.",
+        "MCPEE permite continuar la tarea sin alterar archivos.",
+        "La siguiente indexacion excluye los directorios generados .next."
+      ],
+      "alternatives": [
+        "Si se solicita explicitamente un archivo inexistente, MCPEE mantiene la comprobacion estricta y comunica el error."
+      ],
+      "postconditions": [
+        "La evidencia obsoleta no se presenta como verificada."
+      ],
+      "rules": [
+        "Las verificaciones de objetivos de modificacion y las aprobaciones no se eluden."
+      ],
+      "acceptance_criteria": [
+        {
+          "given": "El indice contiene archivos generados .next desaparecidos.",
+          "when": "Se solicita arrancar una aplicacion sin editar archivos.",
+          "then": "La evidencia no disponible se comunica y no impide continuar la tarea."
+        },
+        {
+          "given": "Se requiere modificar un objetivo existente o comprobar un archivo solicitado explicitamente.",
+          "when": "Su evidencia no es valida.",
+          "then": "Las comprobaciones y autorizaciones existentes permanecen vigentes."
+        },
+        {
+          "given": "Se sincronizan fuentes con un directorio .next.",
+          "when": "Se construye el inventario.",
+          "then": "Los archivos generados de .next no se incluyen."
+        }
+      ],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+          "line": 5,
+          "quote": "MCPEE excluye los directorios generados `.next` de futuras indexaciones."
+        },
+        {
+          "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+          "line": 10,
+          "quote": "modificacion conserva sus controles; no se ocultan errores de integridad."
+        }
+      ]
+    }
+  ],
+  "open_questions": [],
+  "decision_reconciliation": [],
+  "coverage": [
+    {
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "line": 3,
+      "status": "covered",
+      "use_cases": [
+        "UC-001"
+      ],
+      "reason": "Define la recuperacion y sus controles."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "line": 12,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Describe limites y fuentes; no agrega requisitos."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-indices-obsoletos.md",
+      "line": 18,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Describe limites y fuentes; no agrega requisitos."
+    }
+  ]
+}

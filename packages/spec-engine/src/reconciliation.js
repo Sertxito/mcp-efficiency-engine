@@ -108,8 +108,14 @@ function inspectScope(root, scope, features) {
   const cases = [];
   for (const useCase of document.use_cases || []) {
     const item = manifestCases.get(useCase.id);
+    const numbered = typeof item?.path === "string" &&
+      /^(P|R|A|ESPEC)\d+ - (.+)$/.exec(path.posix.basename(item.path));
+    const state = numbered && ({ P: "proposed", R: "reviewed", A: "approved", ESPEC: "approved" })[numbered[1]];
+    const canonicalName = numbered && numbered[2] === caseFileName(useCase) &&
+      ([directory, `${directory}/${state}`].includes(path.posix.dirname(item.path)) ||
+        require("./storage").isOwnedNumberedCase(root, path.posix.basename(directory), item));
     if (!item || (item.path !== `${directory}/${useCase.id}.md` &&
-        item.path !== `${directory}/${caseFileName(useCase)}`) ||
+        item.path !== `${directory}/${caseFileName(useCase)}` && !canonicalName) ||
         !/^[a-f0-9]{64}$/.test(item.sha256 || "")) {
       issues.push({ type: "invalid-case-manifest", case_id: useCase.id });
       continue;
@@ -202,11 +208,96 @@ function graphReconciliation(root, scopes, sourceHashes) {
   };
 }
 
+function changeReconciliation(root, features, statuses) {
+  const byId = new Map(features.map(feature => [path.posix.basename(feature.directory), feature]));
+  const statusById = new Map(statuses.map(status => [status.id, status]));
+  const describe = feature => {
+    const id = path.posix.basename(feature.directory);
+    const status = statusById.get(id);
+    return {
+      feature: id, path: feature.manifest.index,
+      specification_sha256: feature.manifest.document_sha256,
+      authoritative: status.authoritative,
+      cases: status.case_reviews.map(item => ({
+        id: item.id, proposal_id: item.proposal_id, path: item.path, sha256: item.sha256,
+      })),
+    };
+  };
+  const predecessorChanges = [];
+  const removed = new Map();
+  const recordRemoved = (feature, file, sha256, kind) => {
+    if (fs.existsSync(projectPath(root, file))) return;
+    const entry = removed.get(file) || { path: file, specifications: [] };
+    const id = path.posix.basename(feature.directory);
+    let specification = entry.specifications.find(item => item.feature === id);
+    if (!specification) {
+      specification = { ...describe(feature), recorded_evidence: [] };
+      entry.specifications.push(specification);
+    }
+    if (!specification.recorded_evidence.some(item => item.sha256 === sha256 && item.kind === kind)) {
+      specification.recorded_evidence.push({ kind, sha256 });
+    }
+    removed.set(file, entry);
+  };
+  for (const feature of features) {
+    const predecessorIds = feature.manifest.authoring_scope?.predecessors ?? [];
+    if (!Array.isArray(predecessorIds) || predecessorIds.some(id => typeof id !== "string")) {
+      throw new Error(`Invalid predecessor references for ${feature.directory}.`);
+    }
+    for (const id of new Set(predecessorIds)) {
+      const predecessor = byId.get(id);
+      const previousStatus = statusById.get(id);
+      const successorStatus = statusById.get(path.posix.basename(feature.directory));
+      const successorNumbers = new Set(successorStatus.case_reviews.map(item => item.proposal_number));
+      const resolutions = (previousStatus?.case_reviews || []).filter(item =>
+        item.superseded && successorNumbers.has(item.superseded.successor.number));
+      const state = resolutions.some(item => !item.superseded.current) ? "stale"
+        : resolutions.length && resolutions.length === previousStatus.case_reviews.length ? "superseded"
+          : resolutions.length ? "partially-reconciled" : "review-required";
+      predecessorChanges.push({
+        successor: describe(feature),
+        predecessor: predecessor ? describe(predecessor) : { feature: id, missing: true },
+        status: state,
+        ...(resolutions.length ? { case_resolutions: resolutions.map(item => ({
+          previous_case: item.id, successor: item.superseded.successor, current: item.superseded.current,
+        })) } : {}),
+        disposition: state === "stale" ? "supersession evidence changed"
+          : state === "superseded" ? "explicitly confirmed supersession"
+            : "review-required; a related source does not prove replacement or equivalence",
+      });
+    }
+    if (statusById.get(path.posix.basename(feature.directory)).fully_superseded) continue;
+    for (const source of feature.manifest.sources) {
+      if (source.coverage_role === "context") continue;
+      if (!require("./scopes").sourceHasCurrentCases(feature.manifest,
+        statusById.get(path.posix.basename(feature.directory)), source)) continue;
+      const file = source.original_path || source.path;
+      recordRemoved(feature, file, source.original_sha256 || source.sha256, "source");
+    }
+    const id = path.posix.basename(feature.directory);
+    if (statusById.get(id).authoritative) {
+      const { value: verification } = readJson(root, `${feature.directory}/verification.json`,
+        "Implementation verification");
+      for (const file of verification.files) {
+        recordRemoved(feature, file.path, file.sha256, "implementation-verification");
+      }
+    }
+  }
+  return {
+    predecessor_changes: predecessorChanges,
+    removed_sources: [...removed.values()].map(entry => ({
+      ...entry, disposition: "review-required; source removal does not imply requirement removal",
+    })),
+  };
+}
+
 function buildSpecificationReconciliation(projectRoot) {
   const root = path.resolve(projectRoot);
   const planning = buildSpecificationScopes(root);
-  const features = listFeatures(root).filter(feature => feature.status !== "unvalidated-manual-draft")
-    .map(feature => readFeature(root, feature.id));
+  const statuses = listFeatures(root).filter(feature => feature.status !== "unvalidated-manual-draft");
+  const allFeatures = statuses.map(feature => readFeature(root, feature.id));
+  const features = allFeatures.filter(({ manifest }) => !manifest.proposal_lineage);
+  const changes = changeReconciliation(root, allFeatures, statuses);
   const scopeMatrix = planning.scopes.map(scope => inspectScope(root, scope, features));
   const distinctFeatures = [...new Map(scopeMatrix.filter(scope => scope.manifest_path)
     .map(scope => [scope.manifest_path, scope])).values()];
@@ -256,7 +347,9 @@ function buildSpecificationReconciliation(projectRoot) {
   const graphBlocked = planning.scopes.length > 0 && graph.status !== "current";
   const report = {
     schema_version: 1, generated_by: "mcpee", kind: "brownfield-specification-reconciliation",
-    status: planning.status === "empty" && !planning.blocked.length ? "empty"
+    status: changes.removed_sources.length ||
+      changes.predecessor_changes.some(item => item.predecessor.missing || item.status === "stale") ? "blocked"
+      : planning.status === "empty" && !planning.blocked.length && !changes.predecessor_changes.length ? "empty"
       : planning.status === "blocked" || blocked || graphBlocked ? "blocked"
       : missing ? "incomplete" : "review-required",
     source_manifest_sha256: planning.source_manifest_sha256,
@@ -278,10 +371,13 @@ function buildSpecificationReconciliation(projectRoot) {
       shared_evidence_candidates: sharedEvidenceCandidates.length,
       cross_scope_source_dependencies: graph.cross_scope_source_dependencies.length,
       contradiction_candidates: graph.contradiction_candidates.length,
+      predecessor_changes: changes.predecessor_changes.length,
+      removed_sources: changes.removed_sources.length,
     },
     scope_matrix: scopeMatrix,
     duplicate_candidates: duplicateCandidates,
     shared_evidence_candidates: sharedEvidenceCandidates,
+    ...changes,
     graph,
     review_gates: {
       owner_review_required: true,

@@ -17,6 +17,8 @@ const SECRET_PATTERNS = [
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/gi,
   /\bsk-[A-Za-z0-9_-]{20,}\b/gi,
   /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{20,}\b/gi,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
   /\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql):\/\/[^:\s/]+:[^@\s/]+@/gi,
@@ -26,12 +28,14 @@ const telemetryContext = new AsyncLocalStorage();
 
 function redactString(input) {
   let value = input;
-  for (const pattern of SECRET_PATTERNS) value = value.replace(pattern, "[REDACTED]");
+  for (const pattern of SECRET_PATTERNS) {
+    value = value.replace(pattern, match => `[REDACTED]${"\n".repeat((match.match(/\n/g) || []).length)}`);
+  }
   let previous;
   do {
     previous = value;
     value = value.replace(
-      /\b((?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*)\s*[:=]\s*)["']?([^\s,;"'&]+)["']?/gi,
+      /\b((?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE_KEY|ACCOUNT_?KEY|SHARED_ACCESS_KEY|SHARED_ACCESS_SIGNATURE)[A-Z0-9_]*)\s*[:=]\s*)["']?([^\s,;"'&]+)["']?/gi,
       "$1[REDACTED]",
     );
   } while (value !== previous);
@@ -202,22 +206,50 @@ function pruneExpiredTelemetryLocked(source, now = Date.now(), force = false) {
       now - fs.statSync(marker).mtimeMs < TELEMETRY_PRUNE_INTERVAL_MS) return 0;
 
   const cutoff = now - TELEMETRY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const parseLine = ({ index, line }) => {
+    try {
+      const event = JSON.parse(line);
+      validateEvent(event);
+      return event;
+    } catch (error) {
+      throw new Error(`Invalid telemetry JSONL at ${source}:${index + 1}: ${error.message}`);
+    }
+  };
+  let hasExpired = false;
+  for (const entry of telemetryLines(source)) {
+    if (!entry.line.trim()) continue;
+    if (Date.parse(parseLine(entry).timestamp) < cutoff) {
+      hasExpired = true;
+      break;
+    }
+  }
+  if (!hasExpired) {
+    fs.writeFileSync(marker, new Date(now).toISOString(), "utf8");
+    return 0;
+  }
   const temporary = `${source}.${crypto.randomUUID()}.tmp`;
   const descriptor = fs.openSync(temporary, "wx");
   let removed = 0;
+  let pending = [], characters = 0;
+  const flush = () => {
+    if (!pending.length) return;
+    fs.writeFileSync(descriptor, pending.join(""), "utf8");
+    pending = [];
+    characters = 0;
+  };
   try {
-    for (const { index, line } of telemetryLines(source)) {
+    for (const entry of telemetryLines(source)) {
+      const { line } = entry;
       if (!line.trim()) continue;
-      let event;
-      try {
-        event = JSON.parse(line);
-        validateEvent(event);
-      } catch (error) {
-        throw new Error(`Invalid telemetry JSONL at ${source}:${index + 1}: ${error.message}`);
-      }
+      const event = parseLine(entry);
       if (Date.parse(event.timestamp) < cutoff) removed += 1;
-      else fs.writeFileSync(descriptor, `${line}\n`, "utf8");
+      else {
+        pending.push(`${line}\n`);
+        characters += line.length + 1;
+        if (characters >= 256 * 1024) flush();
+      }
     }
+    flush();
     fs.closeSync(descriptor);
   } catch (error) {
     fs.closeSync(descriptor);
@@ -283,25 +315,30 @@ function validateEvent(event) {
   }
 }
 
-function readEvents(projectRoot) {
+function forEachEvent(projectRoot, visit) {
   return withTelemetryFileLock(projectRoot, (source) => {
     const now = Date.now();
     pruneExpiredTelemetryLocked(source, now);
-    if (!fs.existsSync(source)) return [];
-    const events = [];
+    if (!fs.existsSync(source)) return;
     const cutoff = now - TELEMETRY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
     for (const { line, index } of telemetryLines(source)) {
       if (!line.trim()) continue;
+      let event;
       try {
-        const event = JSON.parse(line);
+        event = JSON.parse(line);
         validateEvent(event);
-        if (Date.parse(event.timestamp) >= cutoff) events.push(event);
       } catch (error) {
         throw new Error(`Invalid telemetry JSONL at ${source}:${index + 1}: ${error.message}`);
       }
+      if (Date.parse(event.timestamp) >= cutoff) visit(event);
     }
-    return events;
   });
+}
+
+function readEvents(projectRoot) {
+  const events = [];
+  forEachEvent(projectRoot, event => events.push(event));
+  return events;
 }
 
 function evaluateTelemetryIntegrity(projectRoot) {
@@ -411,6 +448,7 @@ module.exports = {
   observeLayer,
   recordEvent,
   readEvents,
+  forEachEvent,
   pruneExpiredTelemetry: (projectRoot, now = Date.now()) =>
     withTelemetryFileLock(projectRoot, (source) => pruneExpiredTelemetryLocked(source, now, true)),
   evaluateTelemetryIntegrity,

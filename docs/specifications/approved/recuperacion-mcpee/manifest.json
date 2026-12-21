@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "generated_by": "mcpee",
+  "kind": "atomic-functional-specifications",
+  "status": "draft-structurally-validated",
+  "review_required": false,
+  "semantic_atomicity": "not-proven-by-structural-validation; one file is not proof of one business goal",
+  "index": "docs/specifications/approved/recuperacion-mcpee/spec.md",
+  "document": "docs/specifications/approved/recuperacion-mcpee/specification.json",
+  "advancement": "validated",
+  "index_sha256": "586ff771f8773a30b583b9b02ca3242f5d98e328de4fe5315626d463eb2f8a3c",
+  "document_sha256": "029cc4efdb43842131751a539f79310938d714a66fd9da522a85651f04622e51",
+  "sources": [
+    {
+      "path": "knowledge/sources/business/recuperacion-mcpee.md",
+      "sha256": "63fe1f97239d7757370ebc9d1c188a1c3532f338be4e7f89f3a05f9b36b883ed",
+      "headings": [
+        {
+          "line": 3,
+          "title": "Alcance aprobado",
+          "level": 2
+        },
+        {
+          "line": 18,
+          "title": "Fuentes de comportamiento existente",
+          "level": 2
+        },
+        {
+          "line": 27,
+          "title": "Fuera de alcance de este primer corte",
+          "level": 2
+        }
+      ],
+      "sections": [
+        {
+          "line": 1,
+          "title": "Recuperacion cuando mcpee_run no esta disponible",
+          "level": 1
+        },
+        {
+          "line": 3,
+          "title": "Alcance aprobado",
+          "level": 2
+        },
+        {
+          "line": 18,
+          "title": "Fuentes de comportamiento existente",
+          "level": 2
+        },
+        {
+          "line": 27,
+          "title": "Fuera de alcance de este primer corte",
+          "level": 2
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "UC-001",
+      "title": "Continuar una tarea con MCPEE local",
+      "name": "continuar-ejecucion-local",
+      "goal": "Continuar una tarea cuando el servidor MCPEE no esta disponible.",
+      "path": "docs/specifications/approved/recuperacion-mcpee/continuar-ejecucion-local.md",
+      "sha256": "4e346b47decea883971acaba56636352b47d1ff11b7f1deadbda0e22c18264a1",
+      "dependencies": [],
+      "open_questions": [],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/recuperacion-mcpee.md",
+          "line": 5,
+          "quote": "Cuando `mcpee_run` no este disponible, MCPEE debe identificar el proyecto"
+        },
+        {
+          "path": "knowledge/sources/business/recuperacion-mcpee.md",
+          "line": 8,
+          "quote": "Para consultar Git utilizara el `repo-status` local existente."
+        }
+      ]
+    }
+  ],
+  "coverage": [
+    {
+      "path": "knowledge/sources/business/recuperacion-mcpee.md",
+      "line": 3,
+      "status": "covered",
+      "use_cases": [
+        "UC-001"
+      ],
+      "reason": "El caso cubre la continuacion local y sus protecciones."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-mcpee.md",
+      "line": 18,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Referencias al comportamiento existente, no requisitos adicionales."
+    },
+    {
+      "path": "knowledge/sources/business/recuperacion-mcpee.md",
+      "line": 27,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "Relaciona expresamente trabajo que no pertenece a este corte."
+    }
+  ],
+  "deferred_sections": 2,
+  "open_questions": [],
+  "unresolved_decisions": 0
+}

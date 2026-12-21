@@ -1,0 +1,90 @@
+{
+  "title": "Tareas técnicas para estabilizar autorización y continuidad de flujos",
+  "specification_sha256": "007ad0660bb33d2f3b48c4143aeb7d5765ce21bac238367afbb631059e85c6e6",
+  "plan_sha256": "541a3d602086dcc65466cfb3cdc4559656093f6884a9bccff4f8feebcc2ec4c7",
+  "tasks": [
+    {
+      "id": "TASK-001",
+      "description": "Rol responsable: backend. Distinguir aprobación, rechazo humano, cancelación sin decisión y fallo del canal. Criterios: una cancelación o fallo no autoriza la acción ni se presenta como rechazo humano; añadir regresiones para los cuatro resultados. Para la comprobación manual, observar el diálogo de VS Code con una acción local segura y registrar el resultado observado; si no puede observarse, dejarla pendiente.",
+      "kind": "implementation",
+      "use_cases": [
+        "UC-001"
+      ],
+      "paths": [
+        "packages/mcp-server/src/server.js",
+        "tests/mcp-server.test.js"
+      ],
+      "depends_on": [],
+      "checks": [
+        "CHECK-001",
+        "CHECK-003"
+      ]
+    },
+    {
+      "id": "TASK-002",
+      "description": "Rol responsable: backend/ejecución. Hacer visible el estado de ejecuciones activas o interrumpidas y los pasos de recuperación sin repetir automáticamente efectos inciertos. Criterios: conservar verificaciones no ejecutadas como pendientes y comunicar bloqueos; no eliminar bloqueos, cachés ni datos ni asumir que un bloqueo está abandonado sin evidencia de titularidad y autorización. Actualizar la guía de ejecución con el comportamiento confirmado.",
+      "kind": "implementation",
+      "use_cases": [
+        "UC-004"
+      ],
+      "paths": [
+        "packages/execution-engine/src/recoverable-sessions.js",
+        "tests/recoverable-sessions.test.js",
+        "docs/COPILOT-EXECUTION.md"
+      ],
+      "depends_on": [],
+      "checks": [
+        "CHECK-001",
+        "CHECK-002"
+      ]
+    },
+    {
+      "id": "TASK-003",
+      "description": "Rol responsable: routing/CLI. Clasificar la intención principal y seleccionar solo contratos y fuentes aplicables, sin interpretar una mención incidental de errores como una solicitud de depuración. Criterios: con CodeGraph ausente, una operación que no lo necesita puede continuar e informa de la evidencia ausente; si lo necesita, mantiene la comprobación y comunica el bloqueo. Documentar el comportamiento verificado.",
+      "kind": "implementation",
+      "use_cases": [
+        "UC-002",
+        "UC-003"
+      ],
+      "paths": [
+        "packages/routing-engine/src/route.js",
+        "packages/spec-engine/src/intent.js",
+        "packages/cli/src/cli.js",
+        "tests/workflow-catalog-routing.test.js",
+        "tests/project.test.js",
+        "docs/KNOWLEDGE.md"
+      ],
+      "depends_on": [],
+      "checks": [
+        "CHECK-001",
+        "CHECK-002"
+      ]
+    },
+    {
+      "id": "TASK-004",
+      "description": "Rol responsable: ejecución/observabilidad. Registrar y presentar el modo de contexto solicitado y utilizado, y distinguir selección de workflow, ejecución integral y aceptación. Criterios: comprobaciones no ejecutadas se informan como no verificadas y permanecen pendientes; no se comunica éxito o aceptación sin evidencia. Incluir la parte de UC-004 relativa al estado pendiente de verificación y actualizar la documentación de arquitectura y observabilidad.",
+      "kind": "implementation",
+      "use_cases": [
+        "UC-004",
+        "UC-005"
+      ],
+      "paths": [
+        "packages/cli/src/cli.js",
+        "packages/execution-engine/src/run-report.js",
+        "tests/project.test.js",
+        "tests/workflow-health.test.js",
+        "tests/unified-specification-workflow.test.js",
+        "docs/ARCHITECTURE.md",
+        "docs/OBSERVABILITY.md"
+      ],
+      "depends_on": [
+        "TASK-002",
+        "TASK-003"
+      ],
+      "checks": [
+        "CHECK-002"
+      ]
+    }
+  ],
+  "open_questions": []
+}

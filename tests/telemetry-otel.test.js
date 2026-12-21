@@ -9,6 +9,40 @@ const { execFileSync } = require("node:child_process");
 const { redact, recordEvent, readEvents, observeLayer, withTelemetryContext, evaluateTelemetryIntegrity, pruneExpiredTelemetry } = require("../packages/core/src/telemetry");
 const { buildOtlpTraceExport, writeLocalOtlpExport } = require("../packages/core/src/otel");
 
+test("run telemetry summaries remain bounded and preserve failure evidence", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-run-telemetry-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const task = "Reconcile a specification";
+  const taskHash = require("node:crypto").createHash("sha256").update(task).digest("hex");
+  const start = recordEvent(root, { event_name: "copilot.execution.started", session_id: "session", trace_id: "trace" });
+  recordEvent(root, { event_name: "unrelated", trace_id: "other" });
+  recordEvent(root, { event_name: "copilot.execution.completed", session_id: "session", trace_id: "trace",
+    attributes: { task_sha256: taskHash, changed_paths: ["spec.md"], outcome: "failure" } });
+  const file = path.join(root, ".mcpee/telemetry/events/copilot.jsonl");
+  const filler = JSON.stringify({ ...start, event_id: "filler", session_id: null, trace_id: "other",
+    payload: { text: "x".repeat(8192) } }) + "\n";
+  const fd = fs.openSync(file, "a");
+  try {
+    for (let i = 0; i < 5000; i += 1) fs.writeSync(fd, filler);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const modulePath = path.resolve(__dirname, "../packages/execution-engine/src/run-report.js");
+  const script = `const {summarizeRunTelemetry}=require(${JSON.stringify(modulePath)});` +
+    `const s=summarizeRunTelemetry(${JSON.stringify(root)},${JSON.stringify(task)},null,Date.parse(${JSON.stringify(start.timestamp)}));` +
+    `console.log(JSON.stringify(s));`;
+  const summary = JSON.parse(execFileSync(process.execPath, ["--max-old-space-size=32", "-e", script], { encoding: "utf8" }));
+  assert.equal(summary.executionEvent.session_id, "session");
+  assert.deepEqual(summary.executionEvent.attributes.changed_paths, ["spec.md"]);
+  assert.equal(summary.traceEventCount, 2);
+  assert.equal(summary.sessionEventCount, 2);
+  assert.equal(summary.startedAt, start.timestamp);
+  const { summarizeRunTelemetry } = require("../packages/execution-engine/src/run-report");
+  assert.equal(summarizeRunTelemetry(root, "A different task", null, Date.now()).executionEvent, null);
+  fs.appendFileSync(file, "{broken\n");
+  assert.throws(() => summarizeRunTelemetry(root, task, null, Date.now()), /Invalid telemetry JSONL/);
+});
+
 test("telemetry reads and prunes incrementally across UTF-8 chunk boundaries without whole-file strings", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-streaming-telemetry-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -47,6 +81,34 @@ test("telemetry reads avoid rewriting the journal on every call while filtering 
   assert.deepEqual(readEvents(root).map(item => item.event_id), [event.event_id]);
   assert.equal(fs.statSync(file).size, size);
   assert.equal(pruneExpiredTelemetry(root), 1);
+});
+
+test("telemetry retention batches writes and avoids temporary copies when nothing expires", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcpee-telemetry-batch-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const current = recordEvent(root, { event_name: "test.current" });
+  const file = path.join(root, ".mcpee/telemetry/events/copilot.jsonl");
+  const events = Array.from({ length: 4000 }, (_, index) => ({
+    ...current, event_id: `current-${index}`, payload: { text: "retained" },
+  }));
+  fs.writeFileSync(file, `${JSON.stringify({ ...current, event_id: "expired", timestamp: "2000-01-01T00:00:00.000Z" })}\n${events.map(event => JSON.stringify(event)).join("\n")}\n`);
+  const originalWrite = fs.writeFileSync;
+  let writes = 0;
+  const writeMock = t.mock.method(fs, "writeFileSync", function (fileOrFd, ...args) {
+    if (typeof fileOrFd === "number") writes += 1;
+    return originalWrite.call(this, fileOrFd, ...args);
+  });
+  assert.equal(pruneExpiredTelemetry(root), 1);
+  writeMock.mock.restore();
+  assert.ok(writes < 20, `Expected buffered retention writes, got ${writes}`);
+  assert.deepEqual(readEvents(root), events);
+  const originalOpen = fs.openSync;
+  const openMock = t.mock.method(fs, "openSync", function (filename, ...args) {
+    assert.ok(!String(filename).endsWith(".tmp"), "No temporary copy is needed when all events are retained.");
+    return originalOpen.call(this, filename, ...args);
+  });
+  assert.equal(pruneExpiredTelemetry(root), 0);
+  openMock.mock.restore();
 });
 
 test("concurrent processes recover an abandoned telemetry lock without losing events", async t => {

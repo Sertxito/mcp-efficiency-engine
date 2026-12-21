@@ -15,10 +15,10 @@ const MAX_APPROVAL_BYTES = 64 * 1024;
 const MAX_PROCESS_OUTPUT_BYTES = 4 * 1024 * 1024;
 const RUN_STATE_DIRECTORY = ".mcpee/state/runs";
 const runProgressSchema = z.object({
-  stage: z.enum(["specification", "plan", "tasks", "indexing", "brownfield", "execution", "approval"]),
+  stage: z.enum(["specification", "plan", "tasks", "indexing", "validation", "brownfield", "execution", "approval"]),
   status: z.enum(["authoring", "repairing", "validated", "indexing", "starting", "thinking",
     "tool-running", "tool-completed", "tool-failed", "waiting-approval", "approval-approved",
-    "approval-denied", "approval-error"]),
+    "approval-denied", "approval-no-decision", "approval-error"]),
   attempt: z.number().int().min(1).max(3), updated_at: z.string(),
   trace_id: z.string().uuid(),
   completed: z.number().int().nonnegative().optional(),
@@ -127,7 +127,7 @@ function admitRun(root, task) {
     for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
       const state = readRunState(root, name.slice(0, -5));
       if (!state.result && (processIsAlive(state.owner_pid) || processIsAlive(state.child_pid))) {
-        return { blocked: `An MCPEE execution may still be active (${state.run_id}). Retrieve its durable status and inspect its owning server; no duplicate work was started.` };
+        return { blocked: `An MCPEE execution may still be active (${state.run_id}, trace ${state.trace_id || "unavailable"}). Its last recorded progress is ${state.progress ? `${state.progress.stage}/${state.progress.status} at ${state.progress.updated_at}` : "not yet available"}. Call mcpee_run_status with this run_id and inspect its owning server; no duplicate work was started.` };
       }
     }
     const state = {
@@ -145,7 +145,7 @@ function admitRun(root, task) {
 }
 
 function persistedRunResult(state, cancel) {
-  if (state.result) return state.result;
+  if (state.result) return runStatusResult(state, state.result);
   const ownerAlive = processIsAlive(state.owner_pid);
   const childAlive = processIsAlive(state.child_pid);
   return {
@@ -162,6 +162,16 @@ function persistedRunResult(state, cancel) {
         ? "Retrieve this same run_id after poll_after_ms. Another server owns the execution; no duplicate task was started."
         : "The owning server stopped before a terminal result was persisted. Inspect this trace and changed files, and recover saved authoring candidates with mcpee specs recover. Do not claim completion or automatically replay the task.",
     }) }],
+  };
+}
+
+function runStatusResult(state, result) {
+  return {
+    ...result,
+    content: [...result.content, {
+      type: "text",
+      text: `Status of previously started run ${state.run_id} (started ${new Date(state.started_at).toISOString()}, last updated ${new Date(state.updated_at).toISOString()}). This status request did not start or retry a task.`,
+    }],
   };
 }
 
@@ -214,23 +224,46 @@ async function requestApprovalFromMcp(client, kind, details, signal, relatedRequ
   if (!capabilities?.elicitation?.form) {
     throw new Error("This MCP host does not support interactive approvals. MCPEE denied the action.");
   }
-  const result = await client.server.elicitInput({
-    mode: "form",
-    message: approvalMessage(kind, details).slice(0, 12_000),
-    requestedSchema: {
-      type: "object",
-      properties: {
-        decision: {
-          type: "string",
-          title: "Decision",
-          enum: ["approve", "deny"],
+  let result;
+  try {
+    result = await client.server.elicitInput({
+      mode: "form",
+      message: approvalMessage(kind, details).slice(0, 12_000),
+      requestedSchema: {
+        type: "object",
+        properties: {
+          decision: {
+            type: "string",
+            title: "Decision for this action",
+            enum: ["approve", "deny"],
+            enumNames: ["Approve this action once", "Deny this action"],
+          },
         },
+        required: ["decision"],
       },
-      required: ["decision"],
-    },
-  }, { timeout: 600_000, signal, ...(relatedRequestId !== undefined ? { relatedRequestId } : {}) });
-  if (result.action !== "accept") return false;
-  return result.content?.decision === undefined || result.content.decision === "approve";
+    }, { timeout: 600_000, signal, ...(relatedRequestId !== undefined ? { relatedRequestId } : {}) });
+  } catch (error) {
+    if (signal?.aborted) {
+      const cancelled = new Error("The MCP approval request was cancelled or closed without a decision; the action was not authorized. Inspect this run's status before retrying. If the host did not display the request, use an interactive session that supports MCP approval forms.");
+      cancelled.code = "approval-no-decision";
+      throw cancelled;
+    }
+    const channel = new Error(`MCP approval channel failed: ${error.message}`);
+    channel.code = "approval-channel-failed";
+    throw channel;
+  }
+  if (result.action === "cancel") {
+    const error = new Error("The MCP approval request was cancelled or closed without a decision; the action was not authorized. Inspect this run's status before retrying. If the host did not display the request, use an interactive session that supports MCP approval forms.");
+    error.code = "approval-no-decision";
+    throw error;
+  }
+  if (result.action === "decline") return false;
+  if (result.action !== "accept" || !result.content ||
+      Object.keys(result.content).length !== 1 ||
+      !["approve", "deny"].includes(result.content.decision)) {
+    throw new Error("The MCP host did not return an explicit approval decision; the action was not authorized.");
+  }
+  return result.content.decision === "approve";
 }
 
 function createApprovalBroker(approve) {
@@ -282,7 +315,8 @@ function createApprovalBroker(approve) {
     } catch (error) {
       process.stderr.write(`[mcpee] MCP approval request failed: ${error.message}\n`);
       if (!response.headersSent) send(503, { approved: false,
-        error: "approval-channel-failed", message: redact(error.message).slice(0, 1000) });
+        error: error.code === "approval-no-decision" ? error.code : "approval-channel-failed",
+        message: redact(error.message).slice(0, 1000) });
     }
   });
 
@@ -327,7 +361,11 @@ function runCopilotCli({
   feature,
   through,
   resumeSessionId,
+  contextMode = "grounded",
 }) {
+  if (!["grounded", "packed"].includes(contextMode)) {
+    throw new Error("contextMode must be 'grounded' or 'packed'.");
+  }
   const cliEntrypoint = path.join(packageRoot, "packages", "cli", "bin", "mcpee.js");
   const marker = `__MCPEE_CHAT_RESULT_${crypto.randomBytes(16).toString("hex")}__`;
   const effectiveTraceId = traceId || crypto.randomUUID();
@@ -345,6 +383,7 @@ function runCopilotCli({
       MCPEE_APPROVAL_BROKER_TOKEN: broker.token,
       MCPEE_CHAT_RESULT_MARKER: marker,
       MCPEE_MCP_TASK_AUTHORIZED: "1",
+        MCPEE_MCP_ORIGINAL_TASK_SHA256: crypto.createHash("sha256").update(task).digest("hex"),
       MCPEE_TRACE_ID: effectiveTraceId,
       MCPEE_PARENT_EVENT_ID: parentEventId,
     };
@@ -355,6 +394,7 @@ function runCopilotCli({
       "--task", task,
       ...(through ? ["--feature", feature, "--through", through] : []),
       ...(resumeSessionId ? ["--resume-session", resumeSessionId] : []),
+      ...(contextMode === "packed" ? ["--pack-context"] : []),
       "--chat-json",
     ], {
       cwd: projectRoot,
@@ -464,7 +504,7 @@ function createRunToolHandler(options) {
   const approvalHostGraceMs = options.approvalHostGraceMs ?? 60_000;
   const pollWindowMs = options.pollWindowMs ?? 20_000;
 
-  const execute = async ({ task, feature, through, resume_session_id }, extra = {}) => {
+  const execute = async ({ task, feature, through, resume_session_id, context_mode }, extra = {}) => {
     if (!fsExists(path.join(projectRoot, ".mcpee", "state", "project.json"))) {
       return {
         isError: true,
@@ -477,7 +517,8 @@ function createRunToolHandler(options) {
       source: "mcpee-mcp-server",
       event_name: "mcp.tool.started",
       trace_id: traceId,
-      attributes: { tool_name: "mcpee_run", run_id: extra.runId || null },
+      attributes: { tool_name: "mcpee_run", run_id: extra.runId || null,
+        context_mode: context_mode || "grounded" },
       payload: { task },
     });
     let outcome;
@@ -507,6 +548,7 @@ function createRunToolHandler(options) {
           ...(typeof details.tool === "string" ? { tool: details.tool.slice(0, 200) } : {}),
           updated_at: new Date().toISOString(), trace_id: traceId,
         };
+        run.progress = run.state.progress;
         run.state.updated_at = Date.now();
         writeRunState(projectRoot, run.state);
       };
@@ -515,11 +557,15 @@ function createRunToolHandler(options) {
       const run = runs.get(extra.runId);
       let settle;
       if (run) run.approvalPending = new Promise(resolve => { settle = resolve; });
-      const hostCall = run ? await waitForOpenCall(run, signal, approvalHostGraceMs) : null;
-      recordEvent(projectRoot, { event_name: "mcp.approval.requested", trace_id: traceId,
-        attributes: { approval_id: approvalId, kind, timeout_ms: 600_000,
-          host_tool_call_open: Boolean(hostCall) } });
       try {
+        const hostCall = run ? await waitForOpenCall(run, signal, approvalHostGraceMs) : null;
+        signal?.throwIfAborted();
+        recordEvent(projectRoot, { event_name: "mcp.approval.requested", trace_id: traceId,
+          attributes: { approval_id: approvalId, kind, timeout_ms: 600_000,
+            host_tool_call_open: Boolean(hostCall) } });
+        if (run && !hostCall) {
+          throw new Error("No MCPEE tool call was open to display the approval. No approval was granted; retrieve the run status and inspect the failure.");
+        }
         const granted = await (options.approve
           ? options.approve(kind, details)
           : requestApprovalFromMcp(options.mcpServer, kind, details, signal, hostCall?.requestId));
@@ -529,8 +575,9 @@ function createRunToolHandler(options) {
             duration_ms: Date.now() - started } });
         return granted;
       } catch (error) {
-        update("approval-error");
-        recordEvent(projectRoot, { event_name: "mcp.approval.failed", trace_id: traceId,
+        const noDecision = error.code === "approval-no-decision";
+        update(noDecision ? "approval-no-decision" : "approval-error");
+        recordEvent(projectRoot, { event_name: noDecision ? "mcp.approval.no_decision" : "mcp.approval.failed", trace_id: traceId,
           attributes: { approval_id: approvalId, kind, duration_ms: Date.now() - started,
             error: redact(error.message) } });
         throw error;
@@ -547,6 +594,7 @@ function createRunToolHandler(options) {
         feature,
         through,
         resumeSessionId: resume_session_id,
+        contextMode: context_mode,
         approve,
         spawnProcess,
         signal,
@@ -602,10 +650,10 @@ function createRunToolHandler(options) {
     };
   };
 
-  return async ({ task, feature, through, resume_session_id, run_id: runId, cancel = false }, extra = {}) => {
+  return async ({ task, feature, through, resume_session_id, context_mode, run_id: runId, cancel = false }, extra = {}) => {
     if (resume_session_id) {
       try {
-        if (!task || runId || feature || through || cancel) {
+        if (!task || runId || feature || through || context_mode !== undefined || cancel) {
           throw new Error("Resume requires the exact original task and resume_session_id only; it cannot start a lifecycle or retrieve/cancel another run.");
         }
         const { record } = require("../../execution-engine/src/recoverable-sessions").readSession(projectRoot, resume_session_id);
@@ -620,7 +668,11 @@ function createRunToolHandler(options) {
             if (error.code !== "ESRCH") throw error;
           }
         }
-        if (record.task_sha256 !== crypto.createHash("sha256").update(task).digest("hex")) {
+        const taskSha = crypto.createHash("sha256").update(task).digest("hex");
+        const recovery = require("../../execution-engine/src/recoverable-sessions");
+        if (record.task_sha256 !== taskSha &&
+            record.origin_task_sha256 !== taskSha &&
+            !recovery.matchesLegacyOriginTask(projectRoot, record, taskSha)) {
           throw new Error("Resume requires the exact original task, not a new instruction to resume. No execution was started.");
         }
       } catch (error) {
@@ -634,6 +686,10 @@ function createRunToolHandler(options) {
     if ((task && runId) || (!task && !runId) || (cancel && !runId)) {
       return { isError: true, content: [{ type: "text", text: "Provide either task to start a run or run_id to retrieve it; cancellation requires run_id." }] };
     }
+    if (runId && context_mode !== undefined) {
+      return { isError: true, content: [{ type: "text", text: "context_mode applies only when starting a new task." }] };
+    }
+    const retrieving = Boolean(runId);
     let run;
     if (runId) {
       run = runs.get(runId);
@@ -648,7 +704,8 @@ function createRunToolHandler(options) {
       }
       const active = [...runs].find(([, entry]) => !entry.result);
       if (active) {
-        return { isError: true, content: [{ type: "text", text: `An MCPEE run is already active (${active[0]}). Retrieve that run_id rather than starting duplicate work.` }] };
+        const progress = active[1].state.progress;
+        return { isError: true, content: [{ type: "text", text: `An MCPEE run is already active (${active[0]}, trace ${active[1].state.trace_id}). Its last recorded progress is ${progress ? `${progress.stage}/${progress.status} at ${progress.updated_at}` : "not yet available"}. Call mcpee_run_status with that run_id rather than starting duplicate work.` }] };
       }
       const admission = admitRun(projectRoot, task);
       if (admission.blocked) return { isError: true, content: [{ type: "text", text: admission.blocked }] };
@@ -659,7 +716,7 @@ function createRunToolHandler(options) {
       runId = state.run_id;
       run = { controller: new AbortController(), result: null, startedAt: state.started_at, progress: null, state };
       runs.set(runId, run);
-      run.promise = execute({ task, feature, through, resume_session_id }, {
+      run.promise = execute({ task, feature, through, resume_session_id, context_mode }, {
         ...extra,
         signal: run.controller.signal,
         runId,
@@ -688,7 +745,7 @@ function createRunToolHandler(options) {
         return run.result;
       });
     }
-    if (run.result) return run.result;
+    if (run.result) return retrieving ? runStatusResult(run.state, run.result) : run.result;
     if (cancel) {
       run.state.status = "cancelling";
       run.state.updated_at = Date.now();
@@ -706,8 +763,7 @@ function createRunToolHandler(options) {
     else extra.signal?.addEventListener("abort", onAbort, { once: true });
     const sleep = ms => new Promise(resolve => { timer = setTimeout(resolve, ms); });
     const heartbeat = async () => {
-      // VS Code renders an elicitation inside chat only while a tool call of this server is open,
-      // so the call stays open while an approval is pending instead of returning "running".
+      // Keep the host call open during approval; the host still controls presentation.
       while (!finished) {
         await sleep(pollWindowMs);
         if (!run.approvalPending) break;
@@ -722,7 +778,7 @@ function createRunToolHandler(options) {
             status: cancel ? "cancelling" : "running",
             run_id: runId,
             elapsed_ms: Math.max(0, Date.now() - run.startedAt),
-            progress: run.progress,
+            progress: run.state.progress,
             poll_after_ms: waiting ? 0 : 20_000,
             next_action: waiting
               ? "An approval is pending. Call mcpee_run_status with this same run_id now; MCPEE shows the approval in chat while that call is open. Do not restart the task."
@@ -732,7 +788,8 @@ function createRunToolHandler(options) {
       };
     };
     try {
-      return await Promise.race([run.promise, heartbeat()]);
+      const result = await Promise.race([run.promise, heartbeat()]);
+      return retrieving && run.result ? runStatusResult(run.state, result) : result;
     } finally {
       finished = true;
       clearTimeout(timer);
@@ -784,14 +841,96 @@ function createMcpServer(options) {
     mcpServer: server,
     spawnProcess: options.spawnProcess,
   });
-  server.registerTool("mcpee_specs_status", {
-    title: "Inspect specification approval and lifecycle",
-    description: "Read current canonical specifications, approval digests and proposed/reviewed/approved transition evidence. No model or project mutation. Use before explicit specification approval. For blocking source drift, inspect whether mcpee_specs_drift_preview permits a human out-of-scope review; explain the actual change and recorded rationale to the user, and only record their explicit review using mcpee_specs_drift_review. Never imply that syncing alone reviews drift.",
+  server.registerTool("mcpee_repository_status", {
+    title: "Inspect local Git status without running Copilot",
+    description: "Use first for Git hygiene, local branch comparison, tracked deletions, or untracked inventory. Returns one bounded result from local Git, no model, specification, approval, remote access, or mutation. Cached upstream is not live GitHub status. Reporting or proposing changes from this inventory does not require starting mcpee_run.",
     inputSchema: {},
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }, async (_input, extra = {}) => {
+    try {
+      const result = await require("../../core/src/repository-status").inspectRepository(options.projectRoot, { signal: extra.signal });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(`Local Git inspection failed: ${error.message}`) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_status", {
+    title: "Inspect specification approval and lifecycle",
+    description: "Read current canonical specifications, per-case P/R/A/ESPEC identities, exact case digests, approval digests and transition evidence. Pass slug to inspect one feature without scanning the entire project. Present the user with links to the current specification, plan and tasks when present, their actual approval states, and a plain-language next action based on next. Explain successor_of and pending_successor when relevant; similar case names do not prove supersession. Do not invent approvals or ask again when an explicit approval has already been recorded. No model or project mutation. Unnumbered existing cases can be registered with mcpee_specs_register_proposals. Use before explicit review, approval or publication. For blocking source drift, inspect mcpee_specs_drift_preview; never imply syncing alone reviews drift.",
+    inputSchema: { slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional() },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const lifecycle = require("../../spec-engine/src/lifecycle");
+      const result = input.slug ? [lifecycle.singleFeatureStatus(options.projectRoot, input.slug)] : lifecycle.listFeatures(options.projectRoot);
+      return { content: [{ type: "text", text: JSON.stringify(result) }, {
+        type: "text", text: require("../../spec-engine/src/status-presentation").formatStatus(options.projectRoot, result),
+      }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_refresh_navigation", {
+    title: "Refresh the specification overview",
+    description: "Refresh the generated project documentation overview when the user asks to update it or after loading a new MCPEE version. Groups related versions, shows the current plan, tasks and next actions, and preserves owner-edited documentation. It does not move, edit, approve or delete specifications or cases, and it does not start a model. Active project runs block the refresh.",
+    inputSchema: {},
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   }, () => {
     try {
-      return { content: [{ type: "text", text: JSON.stringify(require("../../spec-engine/src/lifecycle").listFeatures(options.projectRoot)) }] };
+      const result = require("../../spec-engine/src/lifecycle").refreshUserNavigation(options.projectRoot);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_archive_preview", {
+    title: "Inspect a predecessor archive",
+    description: "Preview a reversible archive of an unimplemented predecessor after its linked successor is approved. Show the affected files and interrupted-session impact. Archiving does not approve tasks, implement anything or formally supersede requirements. Use only for an explicitly requested migration.",
+    inputSchema: {
+      slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      successor: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      reviewer: z.string().trim().min(1).max(160),
+      reason: z.string().trim().min(1).max(4000),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const result = require("../../spec-engine/src/archive").previewArchive(options.projectRoot, input);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_archive_confirm", {
+    title: "Archive an approved predecessor",
+    description: "Only when the owner explicitly requests this migration, archive the exact preview using its confirm_sha256. Preserve original bytes and approvals, block affected interrupted sessions until restoration, and keep the successor unchanged. Archival is not formal supersession.",
+    inputSchema: {
+      slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      successor: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      reviewer: z.string().trim().min(1).max(160),
+      reason: z.string().trim().min(1).max(4000),
+      confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  }, input => {
+    try {
+      const { confirm_sha256, ...selection } = input;
+      const result = require("../../spec-engine/src/archive").archivePredecessor(options.projectRoot,
+        { ...selection, confirmSha256: confirm_sha256 });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_archive_restore", {
+    title: "Restore an archived predecessor",
+    description: "Only when explicitly requested, verify and restore an archived predecessor and its original files to their original paths. Existing destination conflicts stop restoration; no approval or implementation is granted. Also recovers an interrupted archive when its recorded files are intact.",
+    inputSchema: { slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/) },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  }, input => {
+    try {
+      const result = require("../../spec-engine/src/archive").restoreArchive(options.projectRoot, input);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
     } catch (error) {
       return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
     }
@@ -857,6 +996,182 @@ function createMcpServer(options) {
       return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
     }
   });
+  const reconciliationInput = {
+    slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    id: z.string().regex(/^Q-\d+$/),
+    case_id: z.string().regex(/^UC-\d+$/),
+    field: z.enum(["preconditions", "main_flow", "alternatives", "postconditions", "rules"]),
+    requirement: z.string().trim().min(8).max(4000),
+  };
+  const globalReconciliationInput = {
+    scope_additions: z.array(z.string().trim().min(8).max(4000)).max(100).optional(),
+    non_goal_replacements: z.array(z.object({
+      from: z.string().trim().min(8).max(4000), to: z.string().trim().min(8).max(4000),
+    }).strict()).max(100).optional(),
+  };
+  const supersessionInput = {
+    previous: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    successor: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    previous_case_id: z.string().regex(/^UC-\d{3}$/).optional(),
+    successor_case_id: z.string().regex(/^UC-\d{3}$/).optional(),
+    reviewer: z.string().trim().min(1).max(160),
+    reason: z.string().trim().min(8).max(4000),
+  };
+  server.registerTool("mcpee_specs_supersession_preview", {
+    title: "Preview a specification supersession",
+    description: "Preview an explicit replacement between approved, verified published cases. Specify case IDs for multi-case features. Show the full preview, including affected dependencies, to the human. This does not change authority.",
+    inputSchema: supersessionInput,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const { previous_case_id, successor_case_id, ...selection } = input;
+      return { content: [{ type: "text", text: JSON.stringify(
+        require("../../spec-engine/src/supersession").previewSupersession(options.projectRoot,
+          { ...selection, previousCaseId: previous_case_id, successorCaseId: successor_case_id })) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_supersession_confirm", {
+    title: "Confirm a specification supersession",
+    description: "Use ONLY after the named human explicitly confirms the exact supersession preview. Pass the same inputs and confirm_sha256. Autopilot or a general request to reconcile is not confirmation. The previous case becomes historical, while the verified successor remains authoritative; this grants no approval.",
+    inputSchema: { ...supersessionInput, confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/) },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const { confirm_sha256, previous_case_id, successor_case_id, ...selection } = input;
+      return { content: [{ type: "text", text: JSON.stringify(
+        require("../../spec-engine/src/supersession").confirmSupersession(options.projectRoot,
+          { ...selection, previousCaseId: previous_case_id, successorCaseId: successor_case_id,
+            confirmSha256: confirm_sha256 })) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  const coverageInput = {
+    slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    decision_id: z.string().regex(/^Q-\d+$/),
+    sections: z.array(z.object({ path: z.string().min(1), line: z.number().int().positive(),
+      status: z.enum(["covered", "out-of-scope", "deferred"]),
+      use_cases: z.array(z.string().regex(/^UC-\d{3}$/)).max(100),
+      reason: z.string().trim().min(8).max(4000) }).strict()).min(1).max(30),
+    evidence: z.array(z.object({ case_id: z.string().regex(/^UC-\d{3}$/),
+      path: z.string().min(1), line: z.number().int().positive(),
+      quote: z.string().trim().min(8).max(4000) }).strict()).max(30).optional(),
+  };
+  server.registerTool("mcpee_specs_coverage_preview", {
+    title: "Preview a source coverage correction",
+    description: "For an already reconciled product decision in a proposed or reviewed specification, preview exact corrections to existing source coverage sections and any exact supporting source quotations. This does not change requirements or grant approval. Covered sections require source evidence in the mapped case. Show the complete preview and require explicit human confirmation before applying it.",
+    inputSchema: coverageInput,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const { decision_id, ...selection } = input;
+      const result = require("../../spec-engine/src/coverage-revision").previewCoverageRevision(options.projectRoot,
+        { ...selection, decisionId: decision_id });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_coverage_confirm", {
+    title: "Apply an explicitly confirmed coverage correction",
+    description: "Only after the human explicitly confirms the exact coverage preview, submit the identical input and preview digest. This revises the proposal, preserves the decision register, invalidates stale reviews and grants no specification approval or implementation authorization.",
+    inputSchema: { ...coverageInput, confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/) },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, async input => {
+    try {
+      const { decision_id, confirm_sha256, ...selection } = input;
+      const result = await require("../../spec-engine/src/coverage-revision").confirmCoverageRevision(options.projectRoot,
+        { ...selection, decisionId: decision_id, confirmSha256: confirm_sha256 });
+      return { content: [{ type: "text", text: JSON.stringify({
+        path: result.path, lifecycle: result.lifecycle, revision: result.revision, changedPaths: result.changedPaths,
+      }) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_reconcile_preview", {
+    title: "Preview a decision reconciliation",
+    description: "Preview one exact requirement for a resolved decision and use case. For a product-scoped decision, optionally include exact scope additions and existing non-goal replacements; show all changes to the human and require explicit confirmation. Delegation for a case does not authorize global scope changes. No specification is changed or approved by preview.",
+    inputSchema: { ...reconciliationInput, ...globalReconciliationInput },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const { previewExplicitReconciliation } = require("../../spec-engine/src/decision-reconciliation");
+      const preview = previewExplicitReconciliation(options.projectRoot, {
+        slug: input.slug, id: input.id, caseId: input.case_id, field: input.field, requirement: input.requirement,
+        scopeAdditions: input.scope_additions, nonGoalReplacements: input.non_goal_replacements,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(preview) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_reconcile_confirm", {
+    title: "Apply an explicitly confirmed decision reconciliation",
+    description: "Use ONLY after the human explicitly confirms the exact preview in chat. Pass the identical inputs and confirm_sha256 from mcpee_specs_reconcile_preview; do not infer confirmation from a request to prepare, reconcile, or proceed. Changed artifacts or inputs require a new preview and confirmation. This may invalidate review evidence; it does not approve any specification, authorize implementation, or require an MCP approval form.",
+    inputSchema: { ...reconciliationInput, ...globalReconciliationInput, confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/) },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, async input => {
+    try {
+      const { confirmExplicitReconciliation } = require("../../spec-engine/src/decision-reconciliation");
+      const result = await confirmExplicitReconciliation(options.projectRoot, {
+        slug: input.slug, id: input.id, caseId: input.case_id, field: input.field,
+        requirement: input.requirement, scopeAdditions: input.scope_additions,
+        nonGoalReplacements: input.non_goal_replacements, confirmSha256: input.confirm_sha256,
+      });
+      return { content: [{ type: "text", text: JSON.stringify({
+        path: result.path, lifecycle: result.lifecycle, revision: result.revision, changedPaths: result.changedPaths,
+      }) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_reconcile_delegate", {
+    title: "Record a bounded reconciliation delegation",
+    description: "Use ONLY when the human explicitly delegates reconciliation of these exact resolved decision/use-case pairs to the agent. Record the accountable owner and their actual instruction; never infer delegation from Autopilot, a request to preview, or permission to review. Scope is limited to these answers as they currently stand; it grants no review, specification approval, implementation, publication or other permission. Inspect decisions and case IDs first. Returns evidence required for delegated application.",
+    inputSchema: {
+      slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      selections: z.array(z.object({ id: z.string().regex(/^Q-\d+$/),
+        case_id: z.string().regex(/^UC-\d+$/) }).strict()).min(1).max(100),
+      reviewer: z.string().trim().min(1).max(160),
+      instruction: z.string().trim().min(8).max(4000),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const { delegateReconciliation } = require("../../spec-engine/src/decision-reconciliation");
+      const result = delegateReconciliation(options.projectRoot, { slug: input.slug,
+        selections: input.selections.map(item => ({ id: item.id, caseId: item.case_id })),
+        reviewer: input.reviewer, instruction: input.instruction });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_reconcile_delegated", {
+    title: "Apply a delegated decision reconciliation",
+    description: "Use only with a previously recorded explicit human delegation covering this exact decision and case. Prepare the requirement faithfully from the existing answer, inspect mcpee_specs_reconcile_preview, and pass its digest with the recorded delegation ID and hash. MCPEE applies only this scoped revision, records delegated-agent provenance and invalidates stale reviews; it never records a human review or approves a specification. Stop for human input if the answer is ambiguous, scope is unclear, the decision changed or evidence is invalid.",
+    inputSchema: { ...reconciliationInput, confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+      delegation_id: z.string().uuid(), delegation_sha256: z.string().regex(/^[a-f0-9]{64}$/) },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, async input => {
+    try {
+      const { applyDelegatedReconciliation } = require("../../spec-engine/src/decision-reconciliation");
+      const result = await applyDelegatedReconciliation(options.projectRoot, {
+        slug: input.slug, id: input.id, caseId: input.case_id, field: input.field,
+        requirement: input.requirement, confirmSha256: input.confirm_sha256,
+        delegationId: input.delegation_id, delegationSha256: input.delegation_sha256,
+      });
+      return { content: [{ type: "text", text: JSON.stringify({
+        path: result.path, lifecycle: result.lifecycle, revision: result.revision, changedPaths: result.changedPaths,
+        authorization: "delegated-agent",
+      }) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
   server.registerTool("mcpee_specs_decide", {
     title: "Record, defer or resolve an owner specification decision",
     description: "Use the user's explicit answer for the exact question in the selected feature's decisions.md. Never infer answers, copy Q IDs between revisions, or mark 'still pending' as resolved. Inspect existing decisions first: do not re-record an already deferred answer unless the owner explicitly changes it. Identical pending/deferred submissions are no-ops. Use resolution=deferred when the owner explicitly places the requirement in a later phase; deferred decisions remain visible and unresolved but do not block approval of the current phase. Use resolution=pending when the requirement is still in scope and awaiting an answer; it blocks approval. resolved means the owner settled the current decision. No model, brownfield batch, CodeGraph, Git, task/verification phase or specification approval is required. Later settlement of pending or deferred answers retains their history. This tool records decisions only; it does not rewrite requirements or resolve deferred source coverage.",
@@ -871,6 +1186,49 @@ function createMcpServer(options) {
   }, input => {
     try {
       const result = require("../../spec-engine/src/lifecycle").resolveDecision(options.projectRoot, input);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_create_successor", {
+    title: "Create a proposed successor to an approved specification",
+    description: "Use only for an explicitly stated owner question and answer that change an approved specification. Inspect the predecessor status and provide its exact current specification digest. MCPEE preserves the approved predecessor, records the new decision durably, blocks further predecessor execution and creates a separate unapproved proposal. Reconcile the decision and review the successor; this operation grants no approval or implementation. On interruption, retry with identical inputs.",
+    inputSchema: {
+      slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      successor: z.string().max(100).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      scope: z.string().optional(),
+      question: z.string().trim().min(8).max(4000),
+      answer: z.string().trim().min(8).max(4000),
+      reviewer: z.string().trim().min(1).max(160),
+      confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const { confirm_sha256, ...selection } = input;
+      const result = require("../../spec-engine/src/successor").createSuccessor(options.projectRoot,
+        { ...selection, confirmSha256: confirm_sha256 });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_add_decision", {
+    title: "Record a new owner specification decision",
+    description: "Use when the owner raises a genuinely new product or use-case decision that has no existing Q-ID in a proposed or reviewed feature. Assigns the next ID without reusing history. Record only the owner's explicit answer; this does not revise requirements, approve a specification or authorize implementation. Approved bundles are rejected without changes; preserve them and use a proposed successor.",
+    inputSchema: {
+      slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      scope: z.string().trim().min(1).max(120).optional(),
+      question: z.string().trim().min(8).max(4000),
+      answer: z.string().trim().min(8).max(4000),
+      reviewer: z.string().trim().min(1).max(160),
+      resolution: z.enum(["resolved", "pending", "deferred"]).optional(),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const result = require("../../spec-engine/src/lifecycle").addDecision(options.projectRoot, input);
       return { content: [{ type: "text", text: JSON.stringify(result) }] };
     } catch (error) {
       return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
@@ -898,6 +1256,112 @@ function createMcpServer(options) {
       return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
     }
   });
+  server.registerTool("mcpee_specs_revise_decisions", {
+    title: "Revise several resolved decisions in one specification",
+    description: "Use only for explicit owner corrections to the listed resolved answers in this one feature. Inspect each question and the current digest with mcpee_specs_status first. All IDs and answers are validated before any change, prior answers are preserved, and automatic validation runs once for the batch. This does not approve the specification or authorize implementation.",
+    inputSchema: {
+      slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      revisions: z.array(z.object({ id: z.string().regex(/^Q-\d+$/),
+        answer: z.string().trim().min(8).max(4000) })).min(1).max(100),
+      reviewer: z.string().trim().min(1).max(160),
+      confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const { confirm_sha256, ...batch } = input;
+      const result = require("../../spec-engine/src/lifecycle").reviseDecisions(options.projectRoot, {
+        ...batch, confirmSha256: confirm_sha256,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_register_proposals", {
+    title: "Assign persistent numbers to existing proposals",
+    description: "Assign stable, project-wide proposal numbers and move canonical case files into their current state within each feature bundle. Existing numbers are preserved. No model, human review, approval or implementation is performed.",
+    inputSchema: {},
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, () => {
+    try {
+      return { content: [{ type: "text", text: JSON.stringify(require("../../spec-engine/src/proposal-identities")
+        .registerExistingProposals(options.projectRoot)) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_review_proposals", {
+    title: "Record selected proposal reviews",
+    description: "Use ONLY when the named human explicitly confirms reviewing the selected P IDs. Read each ID and exact case sha256 from mcpee_specs_status first. This records only the selected reviews, produces corresponding R IDs and does not approve any requirement. Multiple explicit selections may be processed together.",
+    inputSchema: {
+      proposals: z.array(z.object({ id: z.string().regex(/^P\d+$/),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).min(1).max(5000),
+      reviewer: z.string().trim().min(1).max(160),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      return { content: [{ type: "text", text: JSON.stringify(require("../../spec-engine/src/proposal-identities")
+        .reviewProposals(options.projectRoot, input)) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_approve_proposals", {
+    title: "Approve selected reviewed proposals",
+    description: "Use ONLY when the human explicitly approves the selected R IDs. Read each current ID and case sha256 from mcpee_specs_status first. Each selected case needs a current human review and its relevant decisions reconciled. This records A IDs, moves the selected case files to approved/, and stores immutable approval snapshots. It does not prepare an implementation workspace, implement the case, approve the whole feature, or publish a final specification; use mcpee_specs_publish_proposals separately when ready to prepare implementation.",
+    inputSchema: {
+      proposals: z.array(z.object({ id: z.string().regex(/^R\d+$/),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).min(1).max(5000),
+      reviewer: z.string().trim().min(1).max(160),
+      reason: z.string().trim().min(1).max(4000),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      return { content: [{ type: "text", text: JSON.stringify(require("../../spec-engine/src/proposal-identities")
+        .approveProposals(options.projectRoot, input)) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_publish_proposals", {
+    title: "Prepare selected approved proposals for implementation",
+    description: "Prepare selected A IDs as independent implementation workspaces using their exact case sha256 from mcpee_specs_status. Preparation does not publish an ESPEC or make the proposal authoritative; successful implementation verification promotes it automatically. Prerequisites must already be prepared or be selected in the same batch. Unselected cases are not approved or implemented.",
+    inputSchema: {
+      proposals: z.array(z.object({ id: z.string().regex(/^A\d+$/),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).min(1).max(5000),
+      reviewer: z.string().trim().min(1).max(160),
+      reason: z.string().trim().min(1).max(4000),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      return { content: [{ type: "text", text: JSON.stringify(require("../../spec-engine/src/atomic-publication")
+        .publishProposals(options.projectRoot, input)) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
+  server.registerTool("mcpee_specs_review", {
+    title: "Record explicitly selected human specification reviews",
+    description: "Use ONLY when the named human explicitly confirms reviewing the selected specifications or use cases. Bind each feature's exact current digest from mcpee_specs_status. Include case_ids to review only those cases; omit it only when the human reviewed the whole feature. A review is not approval. Decisions may remain unreconciled and continue to block approval. Never infer review from validation, answering questions, generation or implementation.",
+    inputSchema: {
+      specifications: z.array(z.object({ slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/),
+        case_ids: z.array(z.string().regex(/^UC-\d+$/)).min(1).optional() }).strict()).min(1).max(5000),
+      reviewer: z.string().trim().min(1).max(160),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const result = require("../../spec-engine/src/lifecycle").reviewSpecifications(options.projectRoot, input);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
   server.registerTool("mcpee_specs_approve", {
     title: "Approve selected specifications by explicit user instruction",
     description: "Use ONLY when the user explicitly says to approve specifications, individually or as a batch. Generating tasks or requesting implementation is NOT approval. The explicit user order authorizes this local approval without per-proposal confirmations. Bind the exact current digests from mcpee_specs_status; record the accountable reviewer and user instruction. Records approval snapshots and state transitions, never approves deployment or product acceptance. Active project runs block relocation.",
@@ -916,15 +1380,40 @@ function createMcpServer(options) {
       return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
     }
   });
+  server.registerTool("mcpee_specs_approve_phase", {
+    title: "Approve a reviewed plan or tasks",
+    description: "Use ONLY when the owner explicitly approves the named plan or tasks. Read its exact current stage SHA-256 from mcpee_specs_status. Record the owner's instruction and reviewer; this approves only the selected phase, never implementation, deployment or another phase. Active project runs block approval.",
+    inputSchema: {
+      slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+      stage: z.enum(["plan", "tasks"]),
+      confirm_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+      reviewer: z.string().trim().min(1).max(160),
+      reason: z.string().trim().min(1).max(4000).describe("The owner's explicit approval instruction."),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, input => {
+    try {
+      const result = require("../../spec-engine/src/lifecycle").approvePhase(options.projectRoot, {
+        slug: input.slug, stage: input.stage, confirmSha256: input.confirm_sha256,
+        reviewer: input.reviewer, reason: input.reason,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: redact(error.message) }] };
+    }
+  });
   server.registerTool("mcpee_run", {
     title: "Run a project task with MCPEE",
     description: [
-      "Use this tool for every engineering request about the current project, without asking the user to invoke a special chat participant.",
+      "Use this tool when a project task needs delegated execution, without asking for a special chat participant. For local Git inventory and hygiene diagnosis, use mcpee_repository_status first and present its result directly; do not start an agent merely to reproduce the inventory.",
       "MCPEE performs local routing and grounding, then executes the task through the authenticated GitHub Copilot CLI agent runtime.",
+      "By default, mcpee_run uses grounded local retrieval. Set context_mode to packed to package the router-selected local sources and skip the additional grounded search; context_mode defaults to grounded.",
       "Invoking this task tool authorizes its selected project context to the authenticated GitHub Copilot runtime and ordinary post-task local synchronization; MCPEE does not ask again for these internal steps.",
       "Nested destructive operations, dependency/tool installation, deployment, other external transfers and sensitive permissions retain their own explicit approval checks.",
-      "Task generation and implementation require explicitly approved specifications. An instruction to generate or implement does not approve requirements: use mcpee_specs_status and mcpee_specs_approve only when the user explicitly orders approval, including batch approval.",
+      "Use mcpee_specs_review only when the human explicitly confirms reviewing the selected whole features or named cases. Never infer a review from machine validation or decision answers. Task generation and implementation require explicitly approved specifications: use mcpee_specs_approve only when the user explicitly orders approval, including batch approval.",
+      "When the owner explicitly approves a plan or tasks, call mcpee_specs_approve_phase with its exact current phase digest before starting dependent work; a request to create tasks alone is not plan approval.",
       "If a canonical cycle stops for source drift, inspect mcpee_specs_status and mcpee_specs_drift_preview. For eligible out-of-scope sources, present the changed source and recorded scope to the human and offer to record their explicit review; never infer or fabricate their review. Other drift remains blocked.",
+      "For resolved decisions use mcpee_specs_reconcile_preview. Apply only after explicit human confirmation via mcpee_specs_reconcile_confirm, or use mcpee_specs_reconcile_delegate and mcpee_specs_reconcile_delegated when the owner explicitly delegates the selected decision/case pairs. Autopilot alone is not delegation. Neither path approves the specification.",
       "Single-phase requests (specification, plan, tasks or clarification) use task only, naming the canonical feature in task, without feature/through. Never set through=tasks to generate only a plan; feature/through are reserved for an explicitly requested multi-phase lifecycle. For explicit owner answers use mcpee_specs_decide, keeping pending decisions open; use mcpee_specs_revise_decision only to correct an already resolved answer with the exact current specification digest. Brownfield discovery excludes generated specifications as input; it is not a clarification or revision command.",
       "This tool only starts a task. If the result is running, call the read-only mcpee_run_status tool with its run_id until the final result; do not start another task or ask the user to poll. Use mcpee_run_cancel to cancel a run.",
       "Return the tool's result to the user; do not make the same project changes again in this chat turn.",
@@ -935,16 +1424,18 @@ function createMcpServer(options) {
       feature: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional().describe("Canonical feature slug; required with through."),
       through: z.enum(["tasks", "verification"]).optional().describe("Explicitly execute validated specification/plan/tasks phases through tasks or implementation checks. Requires feature. Stops on genuine decisions, drift or failures; never proves product acceptance."),
       resume_session_id: z.string().uuid().optional().describe("Explicitly resume this recorded interrupted SDK session with its exact original task. Mutually exclusive with feature/through. Does not replay completed work or bypass nested action approvals."),
+      context_mode: z.enum(["grounded", "packed"]).optional().describe("Choose grounded retrieval (default) or package router-selected local sources without additional grounded search."),
     },
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
       openWorldHint: true,
     },
-  }, ({ task, feature, through, resume_session_id }, extra = {}) => runHandler({ task, feature, through, resume_session_id }, extra));
+  }, ({ task, feature, through, resume_session_id, context_mode }, extra = {}) =>
+    runHandler({ task, feature, through, resume_session_id, context_mode }, extra));
   server.registerTool("mcpee_run_status", {
     title: "Check MCPEE run status",
-    description: "Retrieve current progress or the persisted result of an existing MCPEE run by run_id, including after a server restart. A dead owner without a final result is interrupted, not successful; inspect its trace and saved authoring candidates instead of replaying the task. This only reads local run state; it does not start, cancel, or modify the run.",
+    description: "Retrieve current progress or the persisted result of an existing MCPEE run by run_id, including after a server restart. A dead owner without a final result is interrupted, not successful; inspect its trace and saved authoring candidates instead of replaying the task. This only reads local run state; it does not start, retry, cancel, or modify the run. For a new requested task, call mcpee_run rather than treating an old result as a new attempt.",
     inputSchema: {
       run_id: z.string().uuid().describe("Existing MCPEE run identifier returned by mcpee_run."),
     },

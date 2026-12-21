@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "generated_by": "mcpee",
+  "kind": "atomic-functional-specifications",
+  "status": "draft-structurally-validated",
+  "review_required": true,
+  "semantic_atomicity": "not-proven-by-structural-validation; one file is not proof of one business goal",
+  "index": "docs/specifications/approved/estabilizacion-flujos-mcpee/spec.md",
+  "sources": [
+    {
+      "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+      "sha256": "fd942665d022e889421d407d245385a26d8555c392deadc4571070fe05a9f916",
+      "headings": [
+        {
+          "line": 5,
+          "title": "Objetivo y alcance",
+          "level": 2
+        },
+        {
+          "line": 12,
+          "title": "Resultados propuestos",
+          "level": 2
+        },
+        {
+          "line": 40,
+          "title": "Limites",
+          "level": 2
+        },
+        {
+          "line": 50,
+          "title": "Criterios de validacion propuestos",
+          "level": 2
+        },
+        {
+          "line": 65,
+          "title": "Evidencia local",
+          "level": 2
+        }
+      ],
+      "sections": [
+        {
+          "line": 1,
+          "title": "Propuesta: estabilizacion de flujos MCPEE",
+          "level": 1
+        },
+        {
+          "line": 5,
+          "title": "Objetivo y alcance",
+          "level": 2
+        },
+        {
+          "line": 12,
+          "title": "Resultados propuestos",
+          "level": 2
+        },
+        {
+          "line": 40,
+          "title": "Limites",
+          "level": 2
+        },
+        {
+          "line": 50,
+          "title": "Criterios de validacion propuestos",
+          "level": 2
+        },
+        {
+          "line": 65,
+          "title": "Evidencia local",
+          "level": 2
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "UC-001",
+      "title": "Autorizar acciones sin decisiones invisibles",
+      "name": "aprobar-acciones",
+      "goal": "Resolver autorizaciones con resultados distinguibles y recuperacion visible.",
+      "path": "docs/specifications/approved/estabilizacion-flujos-mcpee/aprobar-acciones.md",
+      "sha256": "972d8414ea7a7e8e7089c32818d4da3dfc97bcc3a2a78c86a9d008a79f317c30",
+      "dependencies": [],
+      "open_questions": [],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 14,
+          "quote": "1. **Aprobaciones y recuperacion.** Cuando una accion requiera autorizacion,"
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 42,
+          "quote": "- No autoaprobar comandos arbitrarios, instalaciones ni operaciones de riesgo."
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 52,
+          "quote": "- Reproducir aprobacion aceptada, rechazada, cancelada y canal no disponible;"
+        }
+      ]
+    },
+    {
+      "id": "UC-002",
+      "title": "Encaminar tareas con contexto aplicable",
+      "name": "encaminar-tareas",
+      "goal": "Seleccionar la intencion y el contexto necesarios para la tarea solicitada.",
+      "path": "docs/specifications/approved/estabilizacion-flujos-mcpee/encaminar-tareas.md",
+      "sha256": "32cdfc231c522ee88ae9fba449666148a9b579dd49f296cd673b73a1ac87cf17",
+      "dependencies": [],
+      "open_questions": [],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 21,
+          "quote": "2. **Intencion y contexto.** Una solicitud de arrancar y verificar una"
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 56,
+          "quote": "- Probar una solicitud de arranque con mencion incidental de errores y multiples"
+        }
+      ]
+    },
+    {
+      "id": "UC-003",
+      "title": "Operar con indice no disponible",
+      "name": "operar-sin-indice",
+      "goal": "Continuar operaciones que no necesitan consultar codigo cuando CodeGraph no esta disponible.",
+      "path": "docs/specifications/approved/estabilizacion-flujos-mcpee/operar-sin-indice.md",
+      "sha256": "3eb7d4b7e939cb66cff26a3597c04c04659fb901004bc4348ffa8015bd4016f8",
+      "dependencies": [],
+      "open_questions": [],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 26,
+          "quote": "3. **Indices y dependencias.** Una operacion que no necesite consultar codigo"
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 58,
+          "quote": "- Probar CodeGraph ausente tanto para una operacion que no lo necesita como"
+        }
+      ]
+    },
+    {
+      "id": "UC-004",
+      "title": "Recuperar ejecuciones sin duplicar efectos",
+      "name": "recuperar-ejecuciones",
+      "goal": "Explicar bloqueos y conservar verificacion pendiente sin repetir efectos inciertos.",
+      "path": "docs/specifications/approved/estabilizacion-flujos-mcpee/recuperar-ejecuciones.md",
+      "sha256": "a4c839d6c07a6aba837efb3413ab0fc80cbbfb71d3c74ff19a28adfdfa7aa247",
+      "dependencies": [],
+      "open_questions": [],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 30,
+          "quote": "4. **Cierre y ejecuciones interrumpidas.** Explicar por que una ejecucion no"
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 43,
+          "quote": "- No borrar bloqueos, caches ni datos sin verificar titularidad y autorizacion."
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 60,
+          "quote": "- Probar recuperacion de ejecucion activa, interrumpida y bloqueo abandonado,"
+        }
+      ]
+    },
+    {
+      "id": "UC-005",
+      "title": "Informar evidencia y cobertura reales",
+      "name": "informar-evidencia",
+      "goal": "Mantener coherentes la documentacion, la telemetria y la evidencia de ejecucion.",
+      "path": "docs/specifications/approved/estabilizacion-flujos-mcpee/informar-evidencia.md",
+      "sha256": "e8962c0b68eb33a059aa7ce123787b31331c24fbc3d6cab86d705c3bbadf5045",
+      "dependencies": [],
+      "open_questions": [],
+      "evidence": [
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 7,
+          "quote": "Permitir que las personas completen tareas en MCPEE sin bloqueos o solicitudes"
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 36,
+          "quote": "5. **Evidencia y documentacion.** Corregir las discrepancias demostradas"
+        },
+        {
+          "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+          "line": 62,
+          "quote": "- Comprobar resultados con pruebas focalizadas y recorridos completos por"
+        }
+      ]
+    }
+  ],
+  "coverage": [
+    {
+      "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+      "line": 5,
+      "status": "covered",
+      "use_cases": [
+        "UC-005"
+      ],
+      "reason": "El objetivo exige evidencia de resultado verificable."
+    },
+    {
+      "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+      "line": 12,
+      "status": "covered",
+      "use_cases": [
+        "UC-001",
+        "UC-002",
+        "UC-003",
+        "UC-004",
+        "UC-005"
+      ],
+      "reason": "Los casos cubren los resultados propuestos."
+    },
+    {
+      "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+      "line": 40,
+      "status": "covered",
+      "use_cases": [
+        "UC-001",
+        "UC-004"
+      ],
+      "reason": "Los casos conservan los limites de autorizacion y recuperacion."
+    },
+    {
+      "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+      "line": 50,
+      "status": "covered",
+      "use_cases": [
+        "UC-001",
+        "UC-002",
+        "UC-003",
+        "UC-004",
+        "UC-005"
+      ],
+      "reason": "Los criterios de los casos preservan la validacion propuesta."
+    },
+    {
+      "path": "knowledge/sources/business/estabilizacion-flujos-mcpee.md",
+      "line": 65,
+      "status": "out-of-scope",
+      "use_cases": [],
+      "reason": "La seccion aporta referencias de auditoria y no nuevos requisitos."
+    }
+  ],
+  "deferred_sections": 1,
+  "open_questions": [],
+  "unresolved_decisions": 0
+}

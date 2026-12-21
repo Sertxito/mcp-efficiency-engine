@@ -1,0 +1,30 @@
+{
+  "title": "Recuperacion de contexto obsoleto",
+  "specification_sha256": "abe1b09ddddf59d2a956a3ae11068e382141eaec6b05546646fb82907d812dab",
+  "design": [
+    {
+      "id": "DESIGN-001",
+      "description": "Excluir .next y comunicar la evidencia automatica obsoleta sin ocultar errores de rutas explicitas ni alterar las verificaciones por objetivo.",
+      "use_cases": [
+        "UC-001"
+      ],
+      "paths": [
+        "packages/source-engine/src/sync.js",
+        "packages/routing-engine/src/route.js",
+        "packages/knowledge-engine/src/unified.js",
+        "tests/source-sync-optimization.test.js",
+        "tests/workflow-catalog-routing.test.js",
+        "docs/KNOWLEDGE.md"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "id": "CHECK-001",
+      "command": "node --test tests/source-sync-optimization.test.js tests/workflow-catalog-routing.test.js",
+      "expected": "Los indices excluyen .next y el enrutamiento informa los resultados obsoletos sin perder comprobaciones estrictas."
+    }
+  ],
+  "risks": [],
+  "open_questions": []
+}
